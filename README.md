@@ -21,10 +21,19 @@ Cancelling `ctx` closes the connection; `zk.Connect` is the same without a conte
 Every operation has a variant that takes a context, such as `conn.GetContext` and
 `lock.LockContext`.
 
+Good to know:
+
+* After an outage longer than the session timeout during which every server refused the
+  client, the client stops insisting on servers that are as recent as the last one it was
+  connected to. That lets it recover if the ensemble lost its data. If the session did survive,
+  the client may briefly see older data, until the server it is connected to has caught up.
+* Host names are resolved again whenever all servers have been tried without success.
+
 Testing
 -------
 
-* `make unittest` runs the tests that don't need a server.
+* `go test ./...` runs the tests that don't need a server, and skips the others unless
+  ZooKeeper is found in `./zookeeper` or `ZOOKEEPER_BIN_PATH`.
 * `e2e/run.sh` (or `make e2e`) runs everything, with the race detector, in a container that brings its own
   ZooKeeper. It needs nothing but podman; select a version with `ZK_VERSION=3.8.8 e2e/run.sh`.
 * `make test` downloads ZooKeeper and runs everything on the host, which needs Java and a C

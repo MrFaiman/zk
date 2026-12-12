@@ -45,7 +45,7 @@ unittest:
 
 .PHONY: test
 test: build zookeeper
-	go test -timeout 500s -v -race -covermode atomic -coverprofile=profile.cov $(PACKAGES)
+	ZOOKEEPER_BIN_PATH=$(CURDIR)/zookeeper/bin go test -timeout 500s -v -race -covermode atomic -coverprofile=profile.cov $(PACKAGES)
 
 # Run all tests in a container that brings its own Go, Java and ZooKeeper.
 .PHONY: e2e

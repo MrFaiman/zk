@@ -165,8 +165,11 @@ type connectRequest struct {
 	TimeOut         int32
 	SessionID       int64
 	Passwd          []byte
+	ReadOnly        bool // whether a read-only server is acceptable, which it never is
 }
 
+// connectResponse is followed by a readOnly flag if the server is recent enough.
+// It is always false, since the client doesn't ask for read-only servers.
 type connectResponse struct {
 	ProtocolVersion int32
 	TimeOut         int32

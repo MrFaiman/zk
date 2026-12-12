@@ -79,6 +79,8 @@ type Conn struct {
 	sessionID        atomic.Int64
 	state            atomic.Int32 // holds a State
 	xid              atomic.Uint32
+	lastConnected    time.Time    // when the last authenticated connection ended
+	withholdZxid     bool         // don't tell servers about lastZxid, see refusedZxid
 	sessionTimeoutMs atomic.Int32 // session timeout in milliseconds
 	passwd           []byte
 
@@ -310,8 +312,12 @@ func WithLogger(logger Logger) ConnOption {
 
 // WithSlog returns a connection option that sends log output to logger.
 // Informational messages are logged at slog.LevelInfo, unless disabled with
-// WithLogInfo, and problems at slog.LevelWarn.
+// WithLogInfo, and problems at slog.LevelWarn. A nil logger selects
+// DefaultLogger.
 func WithSlog(logger *slog.Logger) ConnOption {
+	if logger == nil {
+		return WithLogger(nil)
+	}
 	return WithLogger(slogLogger{logger})
 }
 
@@ -421,8 +427,11 @@ func (c *Conn) SessionID() int64 {
 
 // SetLogger sets the logger to be used for printing errors.
 // Logger is an interface provided by this package. It is safe to call
-// SetLogger while the connection is in use.
+// SetLogger while the connection is in use. A nil logger selects DefaultLogger.
 func (c *Conn) SetLogger(l Logger) {
+	if l == nil {
+		l = DefaultLogger
+	}
 	c.logger.Store(&l)
 }
 
@@ -558,9 +567,14 @@ func (c *Conn) runConnection(ctx context.Context) error {
 		c.logf("authentication failed: %s", err)
 		if errors.Is(err, ErrSessionExpired) {
 			c.invalidateWatches(err)
+		} else if !c.withholdZxid && c.refusedZxid(err) {
+			c.logf("no server accepted the session for longer than its timeout, retrying without the last seen zxid")
+			c.withholdZxid = true
 		}
 		return err
 	}
+	c.withholdZxid = false
+	defer func() { c.lastConnected = time.Now() }()
 	c.infof("authenticated: id=%d, timeout=%d", c.SessionID(), c.sessionTimeoutMs.Load())
 	c.hostProvider.Connected() // mark success
 
@@ -607,6 +621,22 @@ func (c *Conn) runConnection(ctx context.Context) error {
 	}
 	wg.Wait()
 	return nil
+}
+
+// refusedZxid reports whether servers probably keep refusing the client because
+// of the last zxid it has seen, given the error of the latest handshake.
+//
+// A server whose state is older than what the client has seen hangs up without
+// a reply, so that the client looks for one that is up to date. If the ensemble
+// lost its data there is no such server, and the client would go on forever. So
+// after trying in vain for longer than the session timeout, it stops mentioning
+// the zxid. In the normal case the server then reports the session as expired,
+// and everything starts afresh. The price is that, if the session did survive
+// such an outage, the client may end up on a server that is lagging behind and
+// briefly see older data than before.
+func (c *Conn) refusedZxid(err error) bool {
+	timeout := time.Duration(c.sessionTimeoutMs.Load()) * time.Millisecond
+	return errors.Is(err, io.EOF) && c.lastZxid.Load() != 0 && time.Since(c.lastConnected) > timeout
 }
 
 func (c *Conn) flushUnsentRequests(err error) {
@@ -768,10 +798,15 @@ func (c *Conn) sendSetWatches(ctx context.Context, reqs []*setWatchesRequest) {
 func (c *Conn) authenticate() error {
 	buf := make([]byte, 256)
 
+	lastZxid := c.lastZxid.Load()
+	if c.withholdZxid {
+		lastZxid = 0
+	}
+
 	// Encode and send a connect request.
 	n, err := encodePacket(buf[4:], &connectRequest{
 		ProtocolVersion: protocolVersion,
-		LastZxidSeen:    c.lastZxid.Load(),
+		LastZxidSeen:    lastZxid,
 		TimeOut:         c.sessionTimeoutMs.Load(),
 		SessionID:       c.SessionID(),
 		Passwd:          c.passwd,
