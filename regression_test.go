@@ -1,0 +1,225 @@
+package zk
+
+import (
+	"encoding/binary"
+	"errors"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// failingWriteConn fails every write after the first ok ones.
+type failingWriteConn struct {
+	net.Conn
+	mu sync.Mutex
+	ok int
+}
+
+func (c *failingWriteConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ok == 0 {
+		return 0, errors.New("injected write failure")
+	}
+	c.ok--
+	return c.Conn.Write(b)
+}
+
+// A failed write while re-sending credentials used to deliver two responses to
+// a channel with room for one, blocking forever with requestsLock held.
+func TestReauthWriteFailureDoesNotDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pipe := fakeDialer(func(c fakeConn) {
+			if c.n != 1 {
+				c.serve()
+				return
+			}
+			// Accept the credentials, then drop the connection.
+			if c.handshake() != nil {
+				return
+			}
+			if hdr, _, err := c.readRequest(); err == nil {
+				c.reply(hdr.Xid, errOk, nil)
+			}
+		})
+		dials := 0
+		dialer := func(network, addr string, timeout time.Duration) (net.Conn, error) {
+			dials++
+			conn, err := pipe(network, addr, timeout)
+			if dials == 2 {
+				// Let the handshake through and fail the credentials.
+				conn = &failingWriteConn{Conn: conn, ok: 1}
+			}
+			return conn, err
+		}
+
+		c, _ := connectFake(t, dialer)
+		if err := c.AddAuth("digest", []byte("user:password")); err != nil {
+			t.Fatal(err)
+		}
+		getEventually(t, c)
+	})
+}
+
+// Malformed frames must drop the connection rather than crash the process.
+func TestMalformedFrames(t *testing.T) {
+	frame := func(parts ...uint32) (b []byte) {
+		for _, p := range parts {
+			b = binary.BigEndian.AppendUint32(b, p)
+		}
+		return b
+	}
+	tests := map[string][]byte{
+		"short watcher event": frame(4, 0xffffffff),
+		"empty":               frame(0),
+		"negative length":     frame(0xffffffff),
+		"header only event":   frame(16, 0xffffffff, 0, 0, 0),
+	}
+	for name, raw := range tests {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+					if c.n != 1 {
+						c.serve()
+						return
+					}
+					if c.handshake() == nil {
+						c.Write(raw)
+						c.readFrame() // wait for the client to hang up
+					}
+				}))
+				time.Sleep(time.Second)
+				getEventually(t, c)
+			})
+		})
+	}
+}
+
+// The recovery path has to cope with foreign names that merely start with the
+// protected prefix, and with nodes directly below the root.
+func TestCreateProtectedRecovery(t *testing.T) {
+	for _, dir := range []string{"", "/dir"} {
+		t.Run("in "+dir+"/", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var created string
+				c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+					if c.handshake() != nil {
+						return
+					}
+					hdr, body, err := c.readRequest()
+					if err != nil {
+						return
+					}
+					if c.n == 1 {
+						// "Crash" after creating the node.
+						var req CreateRequest
+						if _, err := decodePacket(body, &req); err != nil {
+							t.Errorf("decoding create: %v", err)
+						}
+						created = req.Path + "0000000007"
+						return
+					}
+					var req getChildren2Request
+					if _, err := decodePacket(body, &req); err != nil {
+						t.Errorf("decoding getChildren2: %v", err)
+					}
+					if want := max(dir, "/"); req.Path != want {
+						t.Errorf("listed %q, want %q", req.Path, want)
+					}
+					c.reply(hdr.Xid, errOk, &getChildren2Response{
+						Children: []string{"_c_short", strings.TrimPrefix(created, dir+"/")},
+					})
+					c.answer()
+				}))
+
+				got, err := c.CreateProtectedEphemeralSequential(dir+"/lock-", nil, WorldACL(PermAll))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != created {
+					t.Errorf("got %q, want %q", got, created)
+				}
+			})
+		})
+	}
+}
+
+// The event callback must run without watchersLock held.
+func TestEventCallbackMayTouchWatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		called := false
+		var c *Conn
+		c = &Conn{
+			watchers: make(map[watchPathType][]chan Event),
+			eventCallback: func(Event) {
+				called = true
+				c.addWatcher("/b", watchTypeData)
+			},
+		}
+		ch := c.addWatcher("/a", watchTypeData)
+		c.invalidateWatches(ErrSessionExpired)
+		if !called {
+			t.Error("callback was not called")
+		}
+		if ev := <-ch; ev.Err != ErrSessionExpired || ev.Path != "/a" {
+			t.Errorf("unexpected event %+v", ev)
+		}
+	})
+}
+
+// Once Close returns, the client's goroutines are gone and the event channel is
+// closed.
+func TestCloseWaitsForShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, events := connectFake(t, fakeDialer(fakeConn.serve))
+		getEventually(t, c)
+		c.Close()
+		for {
+			select {
+			case _, ok := <-events:
+				if !ok {
+					return
+				}
+			default:
+				t.Fatal("event channel still open after Close")
+			}
+		}
+	})
+}
+
+// Requests that race with reconnects, watch resets and SetLogger. Only
+// interesting with -race.
+func TestReconnectRaces(t *testing.T) {
+	c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+		if c.handshake() != nil {
+			return
+		}
+		for range 3 {
+			hdr, _, err := c.readRequest()
+			if err != nil {
+				return
+			}
+			var body any
+			if hdr.Opcode == opGetData {
+				body = &getDataResponse{Data: []byte("ok")}
+			}
+			if c.reply(hdr.Xid, errOk, body) != nil {
+				return
+			}
+		}
+	}))
+	c.AddAuth("digest", []byte("user:password"))
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 50 {
+				c.GetW("/x")
+				c.SetLogger(discardLogger{})
+			}
+		})
+	}
+	wg.Wait()
+}

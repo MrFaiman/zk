@@ -83,7 +83,7 @@ func TestFLWSrvr(t *testing.T) {
 	stats := statsSlice[0]
 
 	if stats.Error != nil {
-		t.Fatalf("error seen in stats: %v", err.Error())
+		t.Fatalf("error seen in stats: %v", stats.Error)
 	}
 
 	if stats.Sent != 4220 {
@@ -132,6 +132,31 @@ func TestFLWSrvr(t *testing.T) {
 
 	if stats.Version != "3.4.6-1569965" {
 		t.Errorf("Version expected: 3.4.6-1569965")
+	}
+}
+
+// Current ZooKeeper releases print the build date in ISO format.
+func TestSrvrBuildDate(t *testing.T) {
+	const out = `Zookeeper version: 3.9.7-0cc8919035e246f6a6e3ebb4ef1df15c4243bce7, built on 2026-10-22 14:12 UTC
+Latency min/avg/max: 0/0.0/0
+Received: 1
+Sent: 0
+Connections: 1
+Outstanding: 0
+Zxid: 0x0
+Mode: standalone
+Node count: 5
+`
+	m := srvrRegexp.FindStringSubmatch(out)
+	if m == nil {
+		t.Fatal("output not recognized")
+	}
+	got, err := parseBuildTime(m[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := time.Date(2026, time.October, 22, 14, 12, 0, 0, time.UTC); !got.Equal(want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
 
@@ -209,14 +234,14 @@ func TestFLWCons(t *testing.T) {
 
 	for _, z := range clients {
 		if z.Error != nil {
-			t.Errorf("error seen: %v", err.Error())
+			t.Errorf("error seen: %v", z.Error)
 		}
 
 		for i, v := range z.Clients {
 			c := results[i]
 
 			if v.Error != nil {
-				t.Errorf("client error seen: %v", err.Error())
+				t.Errorf("client error seen: %v", v.Error)
 			}
 
 			if v.Queued != c.Queued {

@@ -3,14 +3,40 @@ package zk
 import (
 	"bufio"
 	"bytes"
-	"fmt"
-	"io/ioutil"
+	"errors"
+	"io"
 	"net"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var (
+	// the parts of the 'srvr' output, up to the node count. The build
+	// date is either MM/DD/YYYY or, in current releases, YYYY-MM-DD.
+	srvrRegexp = regexp.MustCompile(`(?m:\A` +
+		`^Zookeeper version: ([A-Za-z0-9\.\-]+), built on ([\d/\-]+ \d\d:\d\d [A-Za-z0-9:\+\-]+).*\n` +
+		`^Latency min/avg/max: (\d+)/([0-9.]+)/(\d+).*\n` +
+		`^Received: (\d+).*\n^Sent: (\d+).*\n^Connections: (\d+).*\n^Outstanding: (\d+).*\n` +
+		`^Zxid: (0x[A-Za-z0-9]+).*\n^Mode: (\w+).*\n^Node count: (\d+))`)
+
+	// one line of the 'cons' output
+	consRegexp = regexp.MustCompile(
+		`^ /((?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?):(?:\d+))\[\d+\]` +
+			`\(queued=(\d+),recved=(\d+),sent=(\d+),sid=(0x[A-Za-z0-9]+),lop=(\w+),est=(\d+),to=(\d+),` +
+			`lcxid=(0x[A-Za-z0-9]+),lzxid=(0x[A-Za-z0-9]+),lresp=(\d+),llat=(\d+),minlat=(\d+),avglat=(\d+),maxlat=(\d+)\)`)
+
+	errNoMatch = errors.New("unable to parse fields from zookeeper response (no regex matches)")
+)
+
+// parseBuildTime parses the build date in the 'srvr' output.
+func parseBuildTime(s string) (time.Time, error) {
+	if t, err := time.Parse("2006-01-02 15:04 MST", s); err == nil {
+		return t, nil
+	}
+	return time.Parse("01/02/2006 15:04 MST", s)
+}
 
 // FLWSrvr is a FourLetterWord helper function. In particular, this function pulls the srvr output
 // from the zookeeper instances and parses the output. A slice of *ServerStats structs are returned
@@ -21,20 +47,6 @@ import (
 // servers had an issue and the "Error" value in the struct should be inspected to determine
 // which server had the issue.
 func FLWSrvr(servers []string, timeout time.Duration) ([]*ServerStats, bool) {
-	// different parts of the regular expression that are required to parse the srvr output
-	const (
-		zrVer   = `^Zookeeper version: ([A-Za-z0-9\.\-]+), built on (\d\d/\d\d/\d\d\d\d \d\d:\d\d [A-Za-z0-9:\+\-]+)`
-		zrLat   = `^Latency min/avg/max: (\d+)/([0-9.]+)/(\d+)`
-		zrNet   = `^Received: (\d+).*\n^Sent: (\d+).*\n^Connections: (\d+).*\n^Outstanding: (\d+)`
-		zrState = `^Zxid: (0x[A-Za-z0-9]+).*\n^Mode: (\w+).*\n^Node count: (\d+)`
-	)
-
-	// build the regex from the pieces above
-	re, err := regexp.Compile(fmt.Sprintf(`(?m:\A%v.*\n%v.*\n%v.*\n%v)`, zrVer, zrLat, zrNet, zrState))
-	if err != nil {
-		return nil, false
-	}
-
 	imOk := true
 	servers = FormatServers(servers)
 	ss := make([]*ServerStats, len(servers))
@@ -48,11 +60,10 @@ func FLWSrvr(servers []string, timeout time.Duration) ([]*ServerStats, bool) {
 			continue
 		}
 
-		matches := re.FindAllStringSubmatch(string(response), -1)
+		matches := srvrRegexp.FindAllStringSubmatch(string(response), -1)
 
 		if matches == nil {
-			err := fmt.Errorf("unable to parse fields from zookeeper response (no regex matches)")
-			ss[i] = &ServerStats{Server: servers[i], Error: err}
+			ss[i] = &ServerStats{Server: servers[i], Error: errNoMatch}
 			imOk = false
 			continue
 		}
@@ -72,7 +83,7 @@ func FLWSrvr(servers []string, timeout time.Duration) ([]*ServerStats, bool) {
 			srvrMode = ModeUnknown
 		}
 
-		buildTime, err := time.Parse("01/02/2006 15:04 MST", match[1])
+		buildTime, err := parseBuildTime(match[1])
 
 		if err != nil {
 			ss[i] = &ServerStats{Server: servers[i], Error: err}
@@ -139,9 +150,7 @@ func FLWRuok(servers []string, timeout time.Duration) []bool {
 			continue
 		}
 
-		if string(response[:4]) == "imok" {
-			oks[i] = true
-		}
+		oks[i] = bytes.HasPrefix(response, []byte("imok"))
 	}
 	return oks
 }
@@ -152,17 +161,6 @@ func FLWRuok(servers []string, timeout time.Duration) []bool {
 // As with FLWSrvr, the boolean value indicates whether one of the requests had
 // an issue. The Clients struct has an Error value that can be checked.
 func FLWCons(servers []string, timeout time.Duration) ([]*ServerClients, bool) {
-	const (
-		zrAddr = `^ /((?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?):(?:\d+))\[\d+\]`
-		zrPac  = `\(queued=(\d+),recved=(\d+),sent=(\d+),sid=(0x[A-Za-z0-9]+),lop=(\w+),est=(\d+),to=(\d+),`
-		zrSesh = `lcxid=(0x[A-Za-z0-9]+),lzxid=(0x[A-Za-z0-9]+),lresp=(\d+),llat=(\d+),minlat=(\d+),avglat=(\d+),maxlat=(\d+)\)`
-	)
-
-	re, err := regexp.Compile(fmt.Sprintf("%v%v%v", zrAddr, zrPac, zrSesh))
-	if err != nil {
-		return nil, false
-	}
-
 	servers = FormatServers(servers)
 	sc := make([]*ServerClients, len(servers))
 	imOk := true
@@ -187,11 +185,10 @@ func FLWCons(servers []string, timeout time.Duration) ([]*ServerClients, bool) {
 				continue
 			}
 
-			m := re.FindAllStringSubmatch(string(line), -1)
+			m := consRegexp.FindAllStringSubmatch(string(line), -1)
 
 			if m == nil {
-				err := fmt.Errorf("unable to parse fields from zookeeper response (no regex matches)")
-				sc[i] = &ServerClients{Error: err}
+				sc[i] = &ServerClients{Error: errNoMatch}
 				imOk = false
 				continue
 			}
@@ -263,5 +260,5 @@ func fourLetterWord(server, command string, timeout time.Duration) ([]byte, erro
 	}
 
 	conn.SetReadDeadline(time.Now().Add(timeout))
-	return ioutil.ReadAll(conn)
+	return io.ReadAll(conn)
 }

@@ -35,12 +35,15 @@ func TestIntegration_Lock(t *testing.T) {
 
 	l2 := NewLock(zk, "/test", acls)
 	go func() {
+		defer close(val)
 		if err := l2.Lock(); err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			return
 		}
 		val <- 2
 		if err := l2.Unlock(); err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			return
 		}
 		val <- 3
 	}()

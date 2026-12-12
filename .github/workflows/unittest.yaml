@@ -16,12 +16,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Go ${{ matrix.go-version }} setup
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
             go-version: ${{ matrix.go-version }} 
 
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
+
+      - name: Vet
+        run: go vet ./...
 
       - name: Run unittest ${{ matrix.go-version }}
         run: make unittest 

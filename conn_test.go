@@ -2,15 +2,17 @@ package zk
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestIntegration_RecurringReAuthHang(t *testing.T) {
-	zkC, err := StartTestCluster(t, 3, ioutil.Discard, ioutil.Discard)
+	zkC, err := StartTestCluster(t, 3, io.Discard, io.Discard)
 	if err != nil {
 		panic(err)
 	}
@@ -58,58 +60,45 @@ func TestIntegration_RecurringReAuthHang(t *testing.T) {
 }
 
 func TestConcurrentReadAndClose(t *testing.T) {
-	WithListenServer(t, func(server string) {
-		conn, _, err := Connect([]string{server}, 15*time.Second)
-		if err != nil {
-			t.Fatalf("Failed to create Connection %s", err)
-		}
-
-		okChan := make(chan struct{})
-		var setErr error
-		go func() {
-			_, setErr = conn.Create("/test-path", []byte("test data"), 0, WorldACL(PermAll))
-			close(okChan)
-		}()
+	synctest.Test(t, func(t *testing.T) {
+		// The server accepts the connection, but never says a word.
+		conn, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+			io.Copy(io.Discard, c)
+		}))
 
 		go func() {
 			time.Sleep(1 * time.Second)
 			conn.Close()
 		}()
 
-		select {
-		case <-okChan:
-			if setErr != ErrConnectionClosed {
-				t.Fatalf("unexpected error returned from Set %v", setErr)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("apparent deadlock!")
+		start := time.Now()
+		_, err := conn.Create("/test-path", []byte("test data"), 0, WorldACL(PermAll))
+		if !errors.Is(err, ErrConnectionClosed) {
+			t.Fatalf("unexpected error returned from Create %v", err)
+		}
+		if d := time.Since(start); d != time.Second {
+			t.Errorf("Create returned after %v, want 1s", d)
 		}
 	})
 }
 
 func TestDeadlockInClose(t *testing.T) {
-	c := &Conn{
-		shouldQuit:     make(chan struct{}),
-		connectTimeout: 1 * time.Second,
-		sendChan:       make(chan *request, sendChanSize),
-		logger:         DefaultLogger,
-	}
+	synctest.Test(t, func(t *testing.T) {
+		c := &Conn{
+			shouldQuit:     make(chan struct{}),
+			closed:         make(chan struct{}),
+			abort:          func() {},
+			connectTimeout: 1 * time.Second,
+			sendChan:       make(chan *request, sendChanSize),
+		}
+		c.SetLogger(discardLogger{})
 
-	for i := 0; i < sendChanSize; i++ {
-		c.sendChan <- &request{}
-	}
+		for range sendChanSize {
+			c.sendChan <- &request{}
+		}
 
-	okChan := make(chan struct{})
-	go func() {
-		c.Close()
-		close(okChan)
-	}()
-
-	select {
-	case <-okChan:
-	case <-time.After(3 * time.Second):
-		t.Fatal("apparent deadlock!")
-	}
+		c.Close() // synctest reports a deadlock
+	})
 }
 
 func TestNotifyWatches(t *testing.T) {

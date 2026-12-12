@@ -1,0 +1,21 @@
+# Image used by e2e/run.sh: the Go toolchain (with cgo, which the race detector
+# needs) plus a ZooKeeper distribution and the JRE to run it. The integration
+# tests start, kill and restart their own ZooKeeper servers, so the servers have
+# to live in the same container as the tests.
+ARG GO_VERSION=1.27
+ARG ZK_VERSION=3.9.7
+
+FROM docker.io/library/zookeeper:${ZK_VERSION} AS zookeeper
+ARG ZK_VERSION
+RUN mv /apache-zookeeper-${ZK_VERSION}-bin /zookeeper
+
+FROM docker.io/library/golang:${GO_VERSION}
+ARG ZK_VERSION
+COPY --from=zookeeper /opt/java/openjdk /opt/java/openjdk
+COPY --from=zookeeper /zookeeper /zookeeper
+ENV JAVA_HOME=/opt/java/openjdk \
+    PATH=/opt/java/openjdk/bin:/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    ZOOKEEPER_BIN_PATH=/zookeeper/bin \
+    ZK_VERSION=${ZK_VERSION} \
+    ZOO_LOG_DIR=/tmp/zookeeper-logs
+WORKDIR /src

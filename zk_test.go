@@ -2,6 +2,7 @@ package zk
 
 import (
 	"context"
+	crand "crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -327,7 +329,7 @@ func TestIntegration_IncrementalReconfig(t *testing.T) {
 	tmpPath := t.TempDir()
 	startPort := int(rand.Int31n(6000) + 10000)
 
-	srvPath := filepath.Join(tmpPath, fmt.Sprintf("srv4"))
+	srvPath := filepath.Join(tmpPath, "srv4")
 	if err := os.Mkdir(srvPath, 0700); err != nil {
 		requireNoErrorf(t, err, "failed to make server path")
 	}
@@ -467,7 +469,8 @@ func TestIntegration_OpsAfterCloseDontDeadlock(t *testing.T) {
 		defer close(ch)
 		for range make([]struct{}, 30) {
 			if _, err := zk.Create(path, []byte{1, 2, 3, 4}, 0, WorldACL(PermAll)); err == nil {
-				t.Fatal("Create did not return error")
+				t.Error("Create did not return error")
+				return
 			}
 		}
 	}()
@@ -496,7 +499,7 @@ func TestIntegration_Multi(t *testing.T) {
 	if err := zk.Delete(path, -1); err != nil && err != ErrNoNode {
 		t.Fatalf("Delete returned error: %+v", err)
 	}
-	ops := []interface{}{
+	ops := []any{
 		&CreateRequest{Path: path, Data: []byte{1, 2, 3, 4}, Acl: WorldACL(PermAll)},
 		&SetDataRequest{Path: path, Data: []byte{1, 2, 3, 4}, Version: -1},
 	}
@@ -549,7 +552,7 @@ func TestIntegration_IfAuthdataSurvivesReconnect(t *testing.T) {
 		} else {
 			msg = fmt.Sprintf("Expecting ErrNoAuth, got `%+v` instead", err)
 		}
-		t.Fatalf(msg)
+		t.Fatal(msg)
 	}
 
 	zk.AddAuth("digest", []byte("userfoo:passbar"))
@@ -594,7 +597,7 @@ func TestIntegration_MultiFailures(t *testing.T) {
 		t.Fatalf("Create returned error: %+v", err)
 	}
 
-	ops := []interface{}{
+	ops := []any{
 		&CreateRequest{Path: firstPath, Data: []byte{1, 2}, Acl: WorldACL(PermAll)},
 		&CreateRequest{Path: secondPath, Data: []byte{3, 4}, Acl: WorldACL(PermAll)},
 	}
@@ -749,11 +752,8 @@ func TestIntegration_Children(t *testing.T) {
 	rb := make([]byte, 1000)
 	hb := make([]byte, 2000)
 	prefix := []byte("/gozk-test-big/")
-	for i := 0; i < 10000; i++ {
-		_, err := rand.Read(rb)
-		if err != nil {
-			t.Fatal("Cannot create random znode name")
-		}
+	for range 10000 {
+		crand.Read(rb)
 		hex.Encode(hb, rb)
 
 		expect := string(append(prefix, hb...))
@@ -812,7 +812,7 @@ func TestIntegration_ChildWatch(t *testing.T) {
 		if ev.Path != "/" {
 			t.Fatalf("Child watcher wrong path %s instead of %s", ev.Path, "/")
 		}
-	case _ = <-time.After(time.Second * 2):
+	case <-time.After(time.Second * 2):
 		t.Fatal("Child watcher timed out")
 	}
 
@@ -839,7 +839,7 @@ func TestIntegration_ChildWatch(t *testing.T) {
 		if ev.Path != "/gozk-test" {
 			t.Fatalf("Child watcher wrong path %s instead of %s", ev.Path, "/")
 		}
-	case _ = <-time.After(time.Second * 2):
+	case <-time.After(time.Second * 2):
 		t.Fatal("Child watcher timed out")
 	}
 }
@@ -883,7 +883,7 @@ func TestIntegration_SetWatchers(t *testing.T) {
 
 	// we create lots of paths to watch, to make sure a "set watches" request
 	// on re-create will be too big and be required to span multiple packets
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		testPath, err := zk.Create(fmt.Sprintf("/gozk-test-%d", i), []byte{}, 0, WorldACL(PermAll))
 		if err != nil {
 			t.Fatalf("Create returned: %+v", err)
@@ -1012,7 +1012,7 @@ func TestIntegration_ExpiringWatch(t *testing.T) {
 		t.Fatal("Children should return at least 1 child")
 	}
 
-	zk.sessionID = 99999
+	zk.sessionID.Store(99999)
 	zk.conn.Close()
 
 	select {
@@ -1028,39 +1028,32 @@ func TestIntegration_ExpiringWatch(t *testing.T) {
 	}
 }
 
+// unreachable is a Dialer for servers that are down.
+func unreachable(string, string, time.Duration) (net.Conn, error) {
+	return nil, errors.New("connection refused")
+}
+
 func TestRequestFail(t *testing.T) {
 	// If connecting fails to all servers in the list then pending requests
 	// should be errored out so they don't hang forever.
-
-	zk, _, err := Connect([]string{"127.0.0.1:32444"}, time.Second*15)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer zk.Close()
-
-	ch := make(chan error)
-	go func() {
-		_, _, err := zk.Get("/blah")
-		ch <- err
-	}()
-	select {
-	case err := <-ch:
-		if err == nil {
-			t.Fatal("Expected non-nil error on failed request due to connection failure")
+	synctest.Test(t, func(t *testing.T) {
+		hosts := NewDNSHostProvider(withLookupHost(func(context.Context, string) ([]string, error) {
+			return []string{"192.0.2.1"}, nil
+		}))
+		zk, _ := connectFake(t, unreachable, WithHostProvider(hosts))
+		if _, _, err := zk.Get("/blah"); !errors.Is(err, ErrNoServer) {
+			t.Fatalf("got error %v, want %v", err, ErrNoServer)
 		}
-	case <-time.After(time.Second * 2):
-		t.Fatal("Get hung when connection could not be made")
-	}
+	})
 }
 
 func TestIdempotentClose(t *testing.T) {
-	zk, _, err := Connect([]string{"127.0.0.1:32444"}, time.Second*15)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// multiple calls to Close() should not panic
-	zk.Close()
-	zk.Close()
+	synctest.Test(t, func(t *testing.T) {
+		zk, _ := connectFake(t, fakeDialer(fakeConn.serve))
+		// multiple calls to Close() should not panic
+		zk.Close()
+		zk.Close()
+	})
 }
 
 func TestIntegration_SlowServer(t *testing.T) {
@@ -1151,7 +1144,7 @@ func TestIntegration_MaxBufferSize(t *testing.T) {
 		t.Fatalf("Create returned error: %+v", err)
 	}
 	var children []string
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		childName, err := zk.Create("/foo/child", nil, FlagEphemeral|FlagSequence, WorldACL(PermAll))
 		if err != nil {
 			t.Fatalf("Create returned error: %+v", err)
@@ -1179,7 +1172,7 @@ func TestIntegration_MaxBufferSize(t *testing.T) {
 
 	// With large node though...
 	data = make([]byte, 1024)
-	for i := 0; i < 1024; i++ {
+	for i := range 1024 {
 		data[i] = byte(i)
 	}
 	_, err = zk.Create("/bar", data, 0, WorldACL(PermAll))
@@ -1248,7 +1241,7 @@ func startSlowProxy(t *testing.T, up, down Rate, upstream string, adj func(ln *L
 			cn, err := tln.Accept()
 			if err != nil {
 				if !strings.Contains(err.Error(), "use of closed network connection") {
-					t.Fatalf("Accept failed: %s", err.Error())
+					t.Errorf("Accept failed: %s", err.Error())
 				}
 				return
 			}
@@ -1269,17 +1262,9 @@ func startSlowProxy(t *testing.T, up, down Rate, upstream string, adj func(ln *L
 					upcn.Close()
 				}()
 				go func() {
-					if _, err := io.Copy(upcn, cn); err != nil {
-						if !strings.Contains(err.Error(), "use of closed network connection") {
-							// log.Printf("Upstream write failed: %s", err.Error())
-						}
-					}
+					io.Copy(upcn, cn)
 				}()
-				if _, err := io.Copy(cn, upcn); err != nil {
-					if !strings.Contains(err.Error(), "use of closed network connection") {
-						// log.Printf("Upstream read failed: %s", err.Error())
-					}
-				}
+				io.Copy(cn, upcn)
 			}(cn)
 		}
 	}()
@@ -1323,7 +1308,7 @@ func requireMinimumZkVersion(t *testing.T, minimum string) {
 	}
 
 	parseFn := func(v string) (parts []int) {
-		for _, s := range strings.Split(v, ".") {
+		for s := range strings.SplitSeq(v, ".") {
 			i, err := strconv.Atoi(s)
 			if err != nil {
 				t.Fatalf("invalid version segment: %q", s)
@@ -1349,7 +1334,7 @@ type testLogger struct {
 	events []string
 }
 
-func (l *testLogger) Printf(msgFormat string, args ...interface{}) {
+func (l *testLogger) Printf(msgFormat string, args ...any) {
 	msg := fmt.Sprintf(msgFormat, args...)
 	fmt.Println(msg)
 	l.mu.Lock()

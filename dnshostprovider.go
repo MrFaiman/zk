@@ -58,6 +58,10 @@ func NewDNSHostProvider(options ...DNSHostProviderOption) *DNSHostProvider {
 // string. It uses DNS to look up addresses for each server, then
 // shuffles them all together.
 func (hp *DNSHostProvider) Init(servers []string) error {
+	return hp.initContext(context.Background(), servers)
+}
+
+func (hp *DNSHostProvider) initContext(ctx context.Context, servers []string) error {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
 
@@ -72,8 +76,7 @@ func (hp *DNSHostProvider) Init(servers []string) error {
 		timeout = _defaultLookupTimeout
 	}
 
-	// TODO: consider using a context from the caller.
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	found := []string{}
@@ -92,7 +95,7 @@ func (hp *DNSHostProvider) Init(servers []string) error {
 	}
 
 	if len(found) == 0 {
-		return fmt.Errorf("No hosts found for addresses %q", servers)
+		return fmt.Errorf("zk: no hosts found for addresses %q", servers)
 	}
 
 	// Randomize the order of the servers to avoid creating hotspots

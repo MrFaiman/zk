@@ -3,7 +3,9 @@ package zk
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log"
+	"log/slog"
 	"reflect"
 	"runtime"
 	"strings"
@@ -18,8 +20,21 @@ var (
 
 type defaultLogger struct{}
 
-func (defaultLogger) Printf(format string, a ...interface{}) {
+func (defaultLogger) Printf(format string, a ...any) {
 	log.Printf(format, a...)
+}
+
+// slogLogger is a Logger that writes to a slog.Logger.
+type slogLogger struct {
+	l *slog.Logger
+}
+
+func (s slogLogger) Printf(format string, a ...any) {
+	s.l.Warn(fmt.Sprintf(format, a...))
+}
+
+func (s slogLogger) Infof(format string, a ...any) {
+	s.l.Info(fmt.Sprintf(format, a...))
 }
 
 type ACL struct {
@@ -270,7 +285,7 @@ type setAuthResponse struct{}
 
 type multiRequestOp struct {
 	Header multiHeader
-	Op     interface{}
+	Op     any
 }
 type multiRequest struct {
 	Ops        []multiRequestOp
@@ -411,10 +426,18 @@ type encoder interface {
 	Encode(buf []byte) (int, error)
 }
 
-func decodePacket(buf []byte, st interface{}) (n int, err error) {
+// isShortBufferPanic reports whether the recovered value r comes from indexing or
+// slicing past the end of a buffer.
+func isShortBufferPanic(r any) bool {
+	e, ok := r.(runtime.Error)
+	return ok && (strings.HasPrefix(e.Error(), "runtime error: slice bounds out of range") ||
+		strings.HasPrefix(e.Error(), "runtime error: index out of range"))
+}
+
+func decodePacket(buf []byte, st any) (n int, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			if e, ok := r.(runtime.Error); ok && strings.HasPrefix(e.Error(), "runtime error: slice bounds out of range") {
+			if isShortBufferPanic(r) {
 				err = ErrShortBuffer
 			} else {
 				panic(r)
@@ -423,7 +446,7 @@ func decodePacket(buf []byte, st interface{}) (n int, err error) {
 	}()
 
 	v := reflect.ValueOf(st)
-	if v.Kind() != reflect.Ptr || v.IsNil() {
+	if v.Kind() != reflect.Pointer || v.IsNil() {
 		return 0, ErrPtrExpected
 	}
 	return decodePacketValue(buf, v)
@@ -432,7 +455,7 @@ func decodePacket(buf []byte, st interface{}) (n int, err error) {
 func decodePacketValue(buf []byte, v reflect.Value) (int, error) {
 	rv := v
 	kind := v.Kind()
-	if kind == reflect.Ptr {
+	if kind == reflect.Pointer {
 		if v.IsNil() {
 			v.Set(reflect.New(v.Type().Elem()))
 		}
@@ -450,8 +473,7 @@ func decodePacketValue(buf []byte, v reflect.Value) (int, error) {
 		} else if de, ok := v.Interface().(decoder); ok {
 			return de.Decode(buf)
 		} else {
-			for i := 0; i < v.NumField(); i++ {
-				field := v.Field(i)
+			for _, field := range v.Fields() {
 				n2, err := decodePacketValue(buf[n:], field)
 				n += n2
 				if err != nil {
@@ -475,11 +497,21 @@ func decodePacketValue(buf []byte, v reflect.Value) (int, error) {
 	case reflect.Slice:
 		switch v.Type().Elem().Kind() {
 		default:
-			count := int(binary.BigEndian.Uint32(buf[n : n+4]))
+			count := int(int32(binary.BigEndian.Uint32(buf[n : n+4])))
 			n += 4
+			if count < 0 {
+				// a null vector
+				v.SetZero()
+				break
+			}
+			if count > len(buf)-n {
+				// Every element takes up at least a byte, so don't allocate
+				// memory for a count that can't be true.
+				return n, ErrShortBuffer
+			}
 			values := reflect.MakeSlice(v.Type(), count, count)
 			v.Set(values)
-			for i := 0; i < count; i++ {
+			for i := range count {
 				n2, err := decodePacketValue(buf[n:], values.Index(i))
 				n += n2
 				if err != nil {
@@ -492,9 +524,7 @@ func decodePacketValue(buf []byte, v reflect.Value) (int, error) {
 				n += 4
 				v.SetBytes(nil)
 			} else {
-				bytes := make([]byte, ln)
-				copy(bytes, buf[n+4:n+4+ln])
-				v.SetBytes(bytes)
+				v.SetBytes(append([]byte{}, buf[n+4:n+4+ln]...))
 				n += 4 + ln
 			}
 		}
@@ -502,10 +532,10 @@ func decodePacketValue(buf []byte, v reflect.Value) (int, error) {
 	return n, nil
 }
 
-func encodePacket(buf []byte, st interface{}) (n int, err error) {
+func encodePacket(buf []byte, st any) (n int, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			if e, ok := r.(runtime.Error); ok && strings.HasPrefix(e.Error(), "runtime error: slice bounds out of range") {
+			if isShortBufferPanic(r) {
 				err = ErrShortBuffer
 			} else {
 				panic(r)
@@ -514,7 +544,7 @@ func encodePacket(buf []byte, st interface{}) (n int, err error) {
 	}()
 
 	v := reflect.ValueOf(st)
-	if v.Kind() != reflect.Ptr || v.IsNil() {
+	if v.Kind() != reflect.Pointer || v.IsNil() {
 		return 0, ErrPtrExpected
 	}
 	return encodePacketValue(buf, v)
@@ -522,7 +552,7 @@ func encodePacket(buf []byte, st interface{}) (n int, err error) {
 
 func encodePacketValue(buf []byte, v reflect.Value) (int, error) {
 	rv := v
-	for v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface {
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
 		v = v.Elem()
 	}
 
@@ -536,8 +566,7 @@ func encodePacketValue(buf []byte, v reflect.Value) (int, error) {
 		} else if en, ok := v.Interface().(encoder); ok {
 			return en.Encode(buf)
 		} else {
-			for i := 0; i < v.NumField(); i++ {
-				field := v.Field(i)
+			for _, field := range v.Fields() {
 				n2, err := encodePacketValue(buf[n:], field)
 				n += n2
 				if err != nil {
@@ -569,7 +598,7 @@ func encodePacketValue(buf []byte, v reflect.Value) (int, error) {
 			count := v.Len()
 			startN := n
 			n += 4
-			for i := 0; i < count; i++ {
+			for i := range count {
 				n2, err := encodePacketValue(buf[n:], v.Index(i))
 				n += n2
 				if err != nil {
@@ -592,7 +621,7 @@ func encodePacketValue(buf []byte, v reflect.Value) (int, error) {
 	return n, nil
 }
 
-func requestStructForOp(op int32) interface{} {
+func requestStructForOp(op int32) any {
 	switch op {
 	case opClose:
 		return &closeRequest{}

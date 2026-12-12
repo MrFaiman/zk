@@ -10,34 +10,34 @@ import (
 
 // TestingT is an interface wrapper around stdlib *testing.T.
 type TestingT interface {
-	Errorf(format string, args ...interface{})
+	Errorf(format string, args ...any)
 	Helper()
 }
 
 // Equal asserts that expected is equal to actual.
-func Equal(t TestingT, want, got interface{}, msgAndArgs ...interface{}) {
+func Equal(t TestingT, want, got any, msgAndArgs ...any) {
 	if !reflect.DeepEqual(want, got) {
 		fail(t, fmt.Sprintf("not equal: want: %+v, got: %+v", want, got), msgAndArgs)
 	}
 }
 
 // NoError asserts that the error is nil.
-func NoError(t TestingT, err error, msgAndArgs ...interface{}) {
+func NoError(t TestingT, err error, msgAndArgs ...any) {
 	if err != nil {
 		fail(t, fmt.Sprintf("unexpected error: %v", err), msgAndArgs)
 	}
 }
 
-func fail(t TestingT, message string, msgAndArgs []interface{}) {
+func fail(t TestingT, message string, msgAndArgs []any) {
 	t.Helper()
 	userMessage := msgAndArgsToString(msgAndArgs)
 	if userMessage != "" {
 		message += ": " + userMessage
 	}
-	t.Errorf(message)
+	t.Errorf("%s", message)
 }
 
-func msgAndArgsToString(msgAndArgs []interface{}) string {
+func msgAndArgsToString(msgAndArgs []any) string {
 	if len(msgAndArgs) == 0 {
 		return ""
 	}

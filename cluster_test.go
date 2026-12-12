@@ -109,8 +109,8 @@ func TestIntegration_NoQuorum(t *testing.T) {
 	if hasSessionEvent1 == nil {
 		t.Fatalf("Failed to connect and get session")
 	}
-	initialSessionID := zk.sessionID
-	DefaultLogger.Printf("    Session established: id=%d, timeout=%d", zk.sessionID, zk.sessionTimeoutMs)
+	initialSessionID := zk.SessionID()
+	DefaultLogger.Printf("    Session established: id=%d, timeout=%d", zk.SessionID(), zk.sessionTimeoutMs.Load())
 
 	// Kill the ZooKeeper leader and wait for the session to reconnect.
 	DefaultLogger.Printf("    Kill the leader")
@@ -152,7 +152,7 @@ func TestIntegration_NoQuorum(t *testing.T) {
 	DefaultLogger.Printf("    Retrying no luck...")
 	var firstDisconnect *Event
 	begin := time.Now()
-	for time.Now().Sub(begin) < 6*time.Second {
+	for time.Since(begin) < 6*time.Second {
 		disconnectedEvent := sl.NewWatcher(sessionStateMatcher(StateDisconnected)).Wait(4 * time.Second)
 		if disconnectedEvent == nil {
 			t.Fatalf("Disconnected event expected")
@@ -176,8 +176,8 @@ func TestIntegration_NoQuorum(t *testing.T) {
 	if hasSessionEvent3 == nil {
 		t.Fatalf("Session has not been reconnected")
 	}
-	if zk.sessionID != initialSessionID {
-		t.Fatalf("Wrong session ID: expected=%d, actual=%d", initialSessionID, zk.sessionID)
+	if zk.SessionID() != initialSessionID {
+		t.Fatalf("Wrong session ID: expected=%d, actual=%d", initialSessionID, zk.SessionID())
 	}
 
 	// Make sure that the session is not dropped soon after reconnect
@@ -256,9 +256,7 @@ type EventLogger struct {
 
 func NewStateLogger(eventCh <-chan Event) *EventLogger {
 	el := &EventLogger{}
-	el.wg.Add(1)
-	go func() {
-		defer el.wg.Done()
+	el.wg.Go(func() {
 		for event := range eventCh {
 			el.lock.Lock()
 			for _, sw := range el.watchers {
@@ -271,7 +269,7 @@ func NewStateLogger(eventCh <-chan Event) *EventLogger {
 			el.events = append(el.events, event)
 			el.lock.Unlock()
 		}
-	}()
+	})
 	return el
 }
 

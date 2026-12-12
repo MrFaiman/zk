@@ -5,6 +5,32 @@ Native Go Zookeeper Client Library
 [![unittest](https://github.com/go-zookeeper/zk/actions/workflows/unittest.yaml/badge.svg?branch=master&event=push)](https://github.com/go-zookeeper/zk/actions/workflows/unittest.yaml)
 [![Coverage Status](https://img.shields.io/codecov/c/github/go-zookeeper/zk/master)](https://codecov.io/gh/go-zookeeper/zk/branch/master)
 
+Requirements
+------------
+
+Go 1.26 or later. The client is tested against ZooKeeper 3.8 and 3.9.
+
+Usage
+-----
+
+```go
+conn, events, err := zk.ConnectContext(ctx, []string{"127.0.0.1"}, 10*time.Second, zk.WithSlog(slog.Default()))
+```
+
+Cancelling `ctx` closes the connection; `zk.Connect` is the same without a context.
+Every operation has a variant that takes a context, such as `conn.GetContext` and
+`lock.LockContext`.
+
+Testing
+-------
+
+* `make unittest` runs the tests that don't need a server.
+* `e2e/run.sh` (or `make e2e`) runs everything, with the race detector, in a container that brings its own
+  ZooKeeper. It needs nothing but podman; select a version with `ZK_VERSION=3.8.8 e2e/run.sh`.
+* `make test` downloads ZooKeeper and runs everything on the host, which needs Java and a C
+  compiler.
+* `e2e/server.sh up` and `e2e/server.sh down` start and stop a standalone server on `127.0.0.1:2181`.
+
 License
 -------
 

@@ -1,4 +1,8 @@
 // Package zk is a native Go client library for the ZooKeeper orchestration service.
+//
+// Every operation of [Conn] has a variant that takes a context. When the
+// context is done these return its error right away, but a request that was
+// already sent can't be recalled: the server may still process it.
 package zk
 
 /*
@@ -13,9 +17,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -59,7 +65,7 @@ type Dialer func(network, address string, timeout time.Duration) (net.Conn, erro
 
 // Logger is an interface that can be implemented to provide custom log output.
 type Logger interface {
-	Printf(string, ...interface{})
+	Printf(string, ...any)
 }
 
 type authCreds struct {
@@ -69,11 +75,11 @@ type authCreds struct {
 
 // Conn is the client connection and tracks all details for communication with the server.
 type Conn struct {
-	lastZxid         int64
-	sessionID        int64
-	state            State // must be 32-bit aligned
-	xid              uint32
-	sessionTimeoutMs int32 // session timeout in milliseconds
+	lastZxid         atomic.Int64
+	sessionID        atomic.Int64
+	state            atomic.Int32 // holds a State
+	xid              atomic.Uint32
+	sessionTimeoutMs atomic.Int32 // session timeout in milliseconds
 	passwd           []byte
 
 	dialer         Dialer
@@ -83,22 +89,24 @@ type Conn struct {
 	conn           net.Conn
 	eventChan      chan Event
 	eventCallback  EventCallback // may be nil
-	shouldQuit     chan struct{}
+	shouldQuit     chan struct{} // closed by Close
 	shouldQuitOnce sync.Once
+	closed         chan struct{}      // closed when the first call to Close returns
+	abort          context.CancelFunc // tears the connection down without waiting for the server
+	done           chan struct{}      // closed once all background goroutines have exited
 	pingInterval   time.Duration
 	recvTimeout    time.Duration
 	connectTimeout time.Duration
 	maxBufferSize  int
 
 	creds   []authCreds
-	credsMu sync.Mutex // protects server
+	credsMu sync.Mutex // protects creds
 
 	sendChan     chan *request
 	requests     map[int32]*request // Xid -> pending request
 	requestsLock sync.Mutex
 	watchers     map[watchPathType][]chan Event
 	watchersLock sync.Mutex
-	closeChan    chan struct{} // channel to tell send loop stop
 
 	// Debug (used by unit tests)
 	reconnectLatch   chan struct{}
@@ -109,21 +117,22 @@ type Conn struct {
 	debugCloseRecvLoop bool
 	resendZkAuthFn     func(context.Context, *Conn) error
 
-	logger  Logger
+	logger  atomic.Pointer[Logger]
 	logInfo bool // true if information messages are logged; false if only errors are logged
 
 	buf []byte
 }
 
-// connOption represents a connection option.
-type connOption func(c *Conn)
+// ConnOption represents a connection option.
+type ConnOption = func(c *Conn)
 
 type request struct {
 	xid        int32
 	opcode     int32
-	pkt        interface{}
-	recvStruct interface{}
-	recvChan   chan response
+	pkt        any
+	recvStruct any
+	recvChan   chan error // receives exactly one value, has room for it
+	settled    atomic.Bool
 
 	// Because sending and receiving happen in separate go routines, there's
 	// a possible race condition when creating watches from outside the read
@@ -135,9 +144,30 @@ type request struct {
 	recvFunc func(*request, *responseHeader, error)
 }
 
-type response struct {
-	zxid int64
-	err  error
+func newRequest(xid, opcode int32, pkt, recvStruct any, recvFunc func(*request, *responseHeader, error)) *request {
+	return &request{
+		xid:        xid,
+		opcode:     opcode,
+		pkt:        pkt,
+		recvStruct: recvStruct,
+		recvChan:   make(chan error, 1),
+		recvFunc:   recvFunc,
+	}
+}
+
+// settle claims the right to decide the outcome of the request and reports
+// whether the caller got it. Several goroutines can race to finish a request
+// (the server's response, a connection loss, a caller giving up); only the one
+// that settles it may touch recvStruct or send on recvChan.
+func (r *request) settle() bool {
+	return r.settled.CompareAndSwap(false, true)
+}
+
+// fail finishes the request with err, unless it is already settled.
+func (r *request) fail(err error) {
+	if r.settle() {
+		r.recvChan <- err
+	}
 }
 
 // Event is an Znode event sent by the server.
@@ -167,7 +197,8 @@ type HostProvider interface {
 
 // ConnectWithDialer establishes a new connection to a pool of zookeeper servers
 // using a custom Dialer. See Connect for further information about session timeout.
-// This method is deprecated and provided for compatibility: use the WithDialer option instead.
+//
+// Deprecated: use Connect with the WithDialer option instead.
 func ConnectWithDialer(servers []string, sessionTimeout time.Duration, dialer Dialer) (*Conn, <-chan Event, error) {
 	return Connect(servers, sessionTimeout, WithDialer(dialer))
 }
@@ -178,7 +209,19 @@ func ConnectWithDialer(servers []string, sessionTimeout time.Duration, dialer Di
 // the session timeout it's possible to reestablish a connection to a different
 // server and keep the same session. This is means any ephemeral nodes and
 // watches are maintained.
-func Connect(servers []string, sessionTimeout time.Duration, options ...connOption) (*Conn, <-chan Event, error) {
+func Connect(servers []string, sessionTimeout time.Duration, options ...ConnOption) (*Conn, <-chan Event, error) {
+	return ConnectContext(context.Background(), servers, sessionTimeout, options...)
+}
+
+// ConnectContext is like Connect, but ties the lifetime of the connection to
+// ctx: when ctx is done the connection is closed as if by calling Close.
+//
+// Use Connect, or a context without a deadline, for a connection that should
+// live until Close is called.
+func ConnectContext(ctx context.Context, servers []string, sessionTimeout time.Duration, options ...ConnOption) (*Conn, <-chan Event, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if len(servers) == 0 {
 		return nil, nil, errors.New("zk: server list must not be empty")
 	}
@@ -192,36 +235,51 @@ func Connect(servers []string, sessionTimeout time.Duration, options ...connOpti
 	conn := &Conn{
 		dialer:         net.DialTimeout,
 		hostProvider:   NewDNSHostProvider(),
-		conn:           nil,
-		state:          StateDisconnected,
 		eventChan:      ec,
 		shouldQuit:     make(chan struct{}),
+		closed:         make(chan struct{}),
+		done:           make(chan struct{}),
 		connectTimeout: 1 * time.Second,
 		sendChan:       make(chan *request, sendChanSize),
 		requests:       make(map[int32]*request),
 		watchers:       make(map[watchPathType][]chan Event),
 		passwd:         emptyPassword,
-		logger:         DefaultLogger,
-		logInfo:        true, // default is true for backwards compatability
+		logInfo:        true, // default is true for backwards compatibility
 		buf:            make([]byte, bufferSize),
 		resendZkAuthFn: resendZkAuth,
 	}
+
+	conn.state.Store(int32(StateDisconnected))
+	conn.SetLogger(DefaultLogger)
 
 	// Set provided options.
 	for _, option := range options {
 		option(conn)
 	}
 
-	if err := conn.hostProvider.Init(srvs); err != nil {
+	var err error
+	if hp, ok := conn.hostProvider.(*DNSHostProvider); ok {
+		err = hp.initContext(ctx, srvs)
+	} else {
+		err = conn.hostProvider.Init(srvs)
+	}
+	if err != nil {
 		return nil, nil, err
 	}
 
 	conn.setTimeouts(int32(sessionTimeout / time.Millisecond))
-	// TODO: This context should be passed in by the caller to be the connection lifecycle context.
-	ctx := context.Background()
+
+	// The loop must outlive ctx, so that Close can still end the session
+	// properly.
+	loopCtx, abort := context.WithCancel(context.WithoutCancel(ctx))
+	conn.abort = abort
+	stop := context.AfterFunc(ctx, conn.Close)
 
 	go func() {
-		conn.loop(ctx)
+		defer close(conn.done)
+		defer abort()
+		defer stop()
+		conn.loop(loopCtx)
 		conn.flushRequests(ErrClosing)
 		conn.invalidateWatches(ErrClosing)
 		close(conn.eventChan)
@@ -230,29 +288,36 @@ func Connect(servers []string, sessionTimeout time.Duration, options ...connOpti
 }
 
 // WithDialer returns a connection option specifying a non-default Dialer.
-func WithDialer(dialer Dialer) connOption {
+func WithDialer(dialer Dialer) ConnOption {
 	return func(c *Conn) {
 		c.dialer = dialer
 	}
 }
 
 // WithHostProvider returns a connection option specifying a non-default HostProvider.
-func WithHostProvider(hostProvider HostProvider) connOption {
+func WithHostProvider(hostProvider HostProvider) ConnOption {
 	return func(c *Conn) {
 		c.hostProvider = hostProvider
 	}
 }
 
 // WithLogger returns a connection option specifying a non-default Logger.
-func WithLogger(logger Logger) connOption {
+func WithLogger(logger Logger) ConnOption {
 	return func(c *Conn) {
-		c.logger = logger
+		c.SetLogger(logger)
 	}
+}
+
+// WithSlog returns a connection option that sends log output to logger.
+// Informational messages are logged at slog.LevelInfo, unless disabled with
+// WithLogInfo, and problems at slog.LevelWarn.
+func WithSlog(logger *slog.Logger) ConnOption {
+	return WithLogger(slogLogger{logger})
 }
 
 // WithLogInfo returns a connection option specifying whether or not information messages
 // should be logged.
-func WithLogInfo(logInfo bool) connOption {
+func WithLogInfo(logInfo bool) ConnOption {
 	return func(c *Conn) {
 		c.logInfo = logInfo
 	}
@@ -264,7 +329,7 @@ type EventCallback func(Event)
 // WithEventCallback returns a connection option that specifies an event
 // callback.
 // The callback must not block - doing so would delay the ZK go routines.
-func WithEventCallback(cb EventCallback) connOption {
+func WithEventCallback(cb EventCallback) ConnOption {
 	return func(c *Conn) {
 		c.eventCallback = cb
 	}
@@ -294,7 +359,7 @@ func WithEventCallback(cb EventCallback) connOption {
 // the child names without an increased buffer size in the client, but they work
 // by inspecting the servers' transaction logs to enumerate children instead of
 // sending an online request to a server.
-func WithMaxBufferSize(maxBufferSize int) connOption {
+func WithMaxBufferSize(maxBufferSize int) ConnOption {
 	return func(c *Conn) {
 		c.maxBufferSize = maxBufferSize
 	}
@@ -304,50 +369,89 @@ func WithMaxBufferSize(maxBufferSize int) connOption {
 // packets to Zookeeper server. The standard Zookeeper client for java defaults
 // to a limit of 1mb. This option should be used for non-standard server setup
 // where znode is bigger than default 1mb.
-func WithMaxConnBufferSize(maxBufferSize int) connOption {
+func WithMaxConnBufferSize(maxBufferSize int) ConnOption {
 	return func(c *Conn) {
 		c.buf = make([]byte, maxBufferSize)
 	}
 }
 
 // Close will submit a close request with ZK and signal the connection to stop
-// sending and receiving packets.
+// sending and receiving packets. It waits a limited time for the server to
+// acknowledge the request and for the background goroutines to exit; an
+// EventCallback that blocks can keep them running for longer.
 func (c *Conn) Close() {
+	first := false
 	c.shouldQuitOnce.Do(func() {
 		close(c.shouldQuit)
-
-		select {
-		case <-c.queueRequest(opClose, &closeRequest{}, &closeResponse{}, nil):
-		case <-time.After(time.Second):
-		}
+		first = true
 	})
+	if !first {
+		<-c.closed
+		return
+	}
+	defer close(c.closed)
+	defer c.abort()
+
+	rq := newRequest(c.nextXid(), opClose, &closeRequest{}, &closeResponse{}, nil)
+	select {
+	case c.sendChan <- rq:
+	case <-c.done:
+		return
+	case <-time.After(c.connectTimeout * 2):
+		c.logf("gave up trying to send opClose to server")
+		return
+	}
+
+	// The client shuts itself down once it has the server's response.
+	select {
+	case <-c.done:
+	case <-time.After(time.Second):
+	}
 }
 
 // State returns the current state of the connection.
 func (c *Conn) State() State {
-	return State(atomic.LoadInt32((*int32)(&c.state)))
+	return State(c.state.Load())
 }
 
 // SessionID returns the current session id of the connection.
 func (c *Conn) SessionID() int64 {
-	return atomic.LoadInt64(&c.sessionID)
+	return c.sessionID.Load()
 }
 
 // SetLogger sets the logger to be used for printing errors.
-// Logger is an interface provided by this package.
+// Logger is an interface provided by this package. It is safe to call
+// SetLogger while the connection is in use.
 func (c *Conn) SetLogger(l Logger) {
-	c.logger = l
+	c.logger.Store(&l)
+}
+
+// logf logs a problem.
+func (c *Conn) logf(format string, args ...any) {
+	(*c.logger.Load()).Printf(format, args...)
+}
+
+// infof logs an informational message, if those are enabled.
+func (c *Conn) infof(format string, args ...any) {
+	if !c.logInfo {
+		return
+	}
+	if l, ok := (*c.logger.Load()).(slogLogger); ok {
+		l.Infof(format, args...)
+		return
+	}
+	c.logf(format, args...)
 }
 
 func (c *Conn) setTimeouts(sessionTimeoutMs int32) {
-	c.sessionTimeoutMs = sessionTimeoutMs
+	c.sessionTimeoutMs.Store(sessionTimeoutMs)
 	sessionTimeout := time.Duration(sessionTimeoutMs) * time.Millisecond
 	c.recvTimeout = sessionTimeout * 2 / 3
 	c.pingInterval = c.recvTimeout / 2
 }
 
 func (c *Conn) setState(state State) {
-	atomic.StoreInt32((*int32)(&c.state), int32(state))
+	c.state.Store(int32(state))
 	c.sendEvent(Event{Type: EventSession, State: state, Server: c.Server()})
 }
 
@@ -363,9 +467,19 @@ func (c *Conn) sendEvent(evt Event) {
 	}
 }
 
-func (c *Conn) connect() error {
+func (c *Conn) connect(ctx context.Context) error {
+	closing := func() error {
+		c.setState(StateDisconnected)
+		c.flushUnsentRequests(ErrClosing)
+		return ErrClosing
+	}
+
 	var retryStart bool
 	for {
+		if ctx.Err() != nil {
+			return closing()
+		}
+
 		c.serverMu.Lock()
 		c.server, retryStart = c.hostProvider.Next()
 		c.serverMu.Unlock()
@@ -378,9 +492,7 @@ func (c *Conn) connect() error {
 			case <-time.After(time.Second):
 				// pass
 			case <-c.shouldQuit:
-				c.setState(StateDisconnected)
-				c.flushUnsentRequests(ErrClosing)
-				return ErrClosing
+				return closing()
 			}
 		}
 
@@ -388,103 +500,24 @@ func (c *Conn) connect() error {
 		if err == nil {
 			c.conn = zkConn
 			c.setState(StateConnected)
-			if c.logInfo {
-				c.logger.Printf("connected to %s", c.Server())
-			}
+			c.infof("connected to %s", c.Server())
 			return nil
 		}
 
-		c.logger.Printf("failed to connect to %s: %v", c.Server(), err)
+		c.logf("failed to connect to %s: %v", c.Server(), err)
 	}
 }
 
-func (c *Conn) sendRequest(
-	opcode int32,
-	req interface{},
-	res interface{},
-	recvFunc func(*request, *responseHeader, error),
-) (
-	<-chan response,
-	error,
-) {
-	rq := &request{
-		xid:        c.nextXid(),
-		opcode:     opcode,
-		pkt:        req,
-		recvStruct: res,
-		recvChan:   make(chan response, 1),
-		recvFunc:   recvFunc,
-	}
-
-	if err := c.sendData(rq); err != nil {
-		return nil, err
-	}
-
-	return rq.recvChan, nil
-}
-
+// loop keeps the client connected until it is closed. Cancelling ctx drops the
+// current connection and makes loop return.
 func (c *Conn) loop(ctx context.Context) {
 	for {
-		if err := c.connect(); err != nil {
+		if err := c.connect(ctx); err != nil {
 			// c.Close() was called
 			return
 		}
 
-		err := c.authenticate()
-		switch {
-		case err == ErrSessionExpired:
-			c.logger.Printf("authentication failed: %s", err)
-			c.invalidateWatches(err)
-		case err != nil && c.conn != nil:
-			c.logger.Printf("authentication failed: %s", err)
-			c.conn.Close()
-		case err == nil:
-			if c.logInfo {
-				c.logger.Printf("authenticated: id=%d, timeout=%d", c.SessionID(), c.sessionTimeoutMs)
-			}
-			c.hostProvider.Connected()        // mark success
-			c.closeChan = make(chan struct{}) // channel to tell send loop stop
-
-			var wg sync.WaitGroup
-
-			wg.Add(1)
-			go func() {
-				defer c.conn.Close() // causes recv loop to EOF/exit
-				defer wg.Done()
-
-				if err := c.resendZkAuthFn(ctx, c); err != nil {
-					c.logger.Printf("error in resending auth creds: %v", err)
-					return
-				}
-
-				if err := c.sendLoop(); err != nil || c.logInfo {
-					c.logger.Printf("send loop terminated: %v", err)
-				}
-			}()
-
-			wg.Add(1)
-			go func() {
-				defer close(c.closeChan) // tell send loop to exit
-				defer wg.Done()
-
-				var err error
-				if c.debugCloseRecvLoop {
-					err = errors.New("DEBUG: close recv loop")
-				} else {
-					err = c.recvLoop(c.conn)
-				}
-				if err != io.EOF || c.logInfo {
-					c.logger.Printf("recv loop terminated: %v", err)
-				}
-				if err == nil {
-					panic("zk: recvLoop should never return nil error")
-				}
-			}()
-
-			c.sendSetWatches()
-			wg.Wait()
-		}
-
+		err := c.runConnection(ctx)
 		c.setState(StateDisconnected)
 
 		select {
@@ -494,7 +527,7 @@ func (c *Conn) loop(ctx context.Context) {
 		default:
 		}
 
-		if err != ErrSessionExpired {
+		if !errors.Is(err, ErrSessionExpired) {
 			err = ErrConnectionClosed
 		}
 		c.flushRequests(err)
@@ -509,13 +542,80 @@ func (c *Conn) loop(ctx context.Context) {
 	}
 }
 
+// runConnection authenticates on the freshly dialed c.conn and serves requests
+// until the connection ends. The error is non-nil if authentication failed.
+func (c *Conn) runConnection(ctx context.Context) error {
+	conn := c.conn
+	defer conn.Close()
+
+	// connCtx is done as soon as this connection is of no more use.
+	connCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+
+	if err := c.authenticate(); err != nil {
+		c.logf("authentication failed: %s", err)
+		if errors.Is(err, ErrSessionExpired) {
+			c.invalidateWatches(err)
+		}
+		return err
+	}
+	c.infof("authenticated: id=%d, timeout=%d", c.SessionID(), c.sessionTimeoutMs.Load())
+	c.hostProvider.Connected() // mark success
+
+	// Watches have to be restored relative to what was seen on the previous
+	// connection, so build the requests before the receive loop moves lastZxid.
+	setWatches := c.setWatchesRequests()
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		defer conn.Close() // causes recv loop to EOF/exit
+
+		if err := c.resendZkAuthFn(connCtx, c); err != nil {
+			c.logf("error in resending auth creds: %v", err)
+			return
+		}
+
+		if err := c.sendLoop(connCtx); err != nil {
+			c.logf("send loop terminated: %v", err)
+		} else {
+			c.infof("send loop terminated")
+		}
+	})
+	wg.Go(func() {
+		defer cancel() // tell send loop to exit
+
+		var err error
+		if c.debugCloseRecvLoop {
+			err = errors.New("DEBUG: close recv loop")
+		} else {
+			err = c.recvLoop(conn)
+		}
+		switch {
+		case err == nil:
+			panic("zk: recvLoop should never return nil error")
+		case errors.Is(err, io.EOF):
+			// A regular disconnect.
+			c.infof("recv loop terminated: %v", err)
+		default:
+			c.logf("recv loop terminated: %v", err)
+		}
+	})
+	if len(setWatches) > 0 {
+		wg.Go(func() { c.sendSetWatches(connCtx, setWatches) })
+	}
+	wg.Wait()
+	return nil
+}
+
 func (c *Conn) flushUnsentRequests(err error) {
 	for {
 		select {
 		default:
 			return
 		case req := <-c.sendChan:
-			req.recvChan <- response{-1, err}
+			req.fail(err)
 		}
 	}
 }
@@ -523,11 +623,22 @@ func (c *Conn) flushUnsentRequests(err error) {
 // Send error to all pending requests and clear request map
 func (c *Conn) flushRequests(err error) {
 	c.requestsLock.Lock()
-	for _, req := range c.requests {
-		req.recvChan <- response{-1, err}
-	}
+	requests := c.requests
 	c.requests = make(map[int32]*request)
 	c.requestsLock.Unlock()
+
+	for _, req := range requests {
+		req.fail(err)
+	}
+}
+
+// takeRequest removes the pending request with the given xid and returns it.
+func (c *Conn) takeRequest(xid int32) (*request, bool) {
+	c.requestsLock.Lock()
+	defer c.requestsLock.Unlock()
+	req, ok := c.requests[xid]
+	delete(c.requests, xid)
+	return req, ok
 }
 
 // Send event to all interested watchers
@@ -543,44 +654,47 @@ func (c *Conn) notifyWatches(ev Event) {
 	case EventNodeDeleted:
 		wTypes = []watchType{watchTypeExist, watchTypeData, watchTypeChild}
 	}
+
+	var notify []chan Event
 	c.watchersLock.Lock()
-	defer c.watchersLock.Unlock()
 	for _, t := range wTypes {
 		wpt := watchPathType{ev.Path, t}
-		if watchers := c.watchers[wpt]; len(watchers) > 0 {
-			for _, ch := range watchers {
-				ch <- ev
-				close(ch)
-			}
-			delete(c.watchers, wpt)
-		}
+		notify = append(notify, c.watchers[wpt]...)
+		delete(c.watchers, wpt)
+	}
+	c.watchersLock.Unlock()
+
+	for _, ch := range notify {
+		ch <- ev
+		close(ch)
 	}
 }
 
 // Send error to all watchers and clear watchers map
 func (c *Conn) invalidateWatches(err error) {
+	// sendEvent runs user code, which must not happen with the lock held.
 	c.watchersLock.Lock()
-	defer c.watchersLock.Unlock()
+	invalidated := c.watchers
+	c.watchers = make(map[watchPathType][]chan Event)
+	c.watchersLock.Unlock()
 
-	if len(c.watchers) >= 0 {
-		for pathType, watchers := range c.watchers {
-			ev := Event{Type: EventNotWatching, State: StateDisconnected, Path: pathType.path, Err: err}
-			c.sendEvent(ev) // also publish globally
-			for _, ch := range watchers {
-				ch <- ev
-				close(ch)
-			}
+	for pathType, watchers := range invalidated {
+		ev := Event{Type: EventNotWatching, State: StateDisconnected, Path: pathType.path, Err: err}
+		c.sendEvent(ev) // also publish globally
+		for _, ch := range watchers {
+			ch <- ev
+			close(ch)
 		}
-		c.watchers = make(map[watchPathType][]chan Event)
 	}
 }
 
-func (c *Conn) sendSetWatches() {
+// setWatchesRequests returns the requests that restore all current watches.
+func (c *Conn) setWatchesRequests() []*setWatchesRequest {
 	c.watchersLock.Lock()
 	defer c.watchersLock.Unlock()
 
 	if len(c.watchers) == 0 {
-		return
+		return nil
 	}
 
 	// NB: A ZK server, by default, rejects packets >1mb. So, if we have too
@@ -598,7 +712,7 @@ func (c *Conn) sendSetWatches() {
 	var req *setWatchesRequest
 	var sizeSoFar int
 
-	n := 0
+	lastZxid := c.lastZxid.Load()
 	for pathType, watchers := range c.watchers {
 		if len(watchers) == 0 {
 			continue
@@ -611,7 +725,7 @@ func (c *Conn) sendSetWatches() {
 			}
 			sizeSoFar = 28 // fixed overhead of a set-watches packet
 			req = &setWatchesRequest{
-				RelativeZxid: c.lastZxid,
+				RelativeZxid: lastZxid,
 				DataWatches:  make([]string, 0),
 				ExistWatches: make([]string, 0),
 				ChildWatches: make([]string, 0),
@@ -626,33 +740,29 @@ func (c *Conn) sendSetWatches() {
 		case watchTypeChild:
 			req.ChildWatches = append(req.ChildWatches, pathType.path)
 		}
-		n++
-	}
-	if n == 0 {
-		return
 	}
 	if req != nil { // don't forget any trailing packet we were building
 		reqs = append(reqs, req)
 	}
 
-	if c.setWatchCallback != nil {
+	if c.setWatchCallback != nil && len(reqs) > 0 {
 		c.setWatchCallback(reqs)
 	}
 
-	go func() {
-		res := &setWatchesResponse{}
-		// TODO: Pipeline these so queue all of them up before waiting on any
-		// response. That will require some investigation to make sure there
-		// aren't failure modes where a blocking write to the channel of requests
-		// could hang indefinitely and cause this goroutine to leak...
-		for _, req := range reqs {
-			_, err := c.request(opSetWatches, req, res, nil)
-			if err != nil {
-				c.logger.Printf("Failed to set previous watches: %v", err)
-				break
-			}
+	return reqs
+}
+
+func (c *Conn) sendSetWatches(ctx context.Context, reqs []*setWatchesRequest) {
+	// TODO: Pipeline these so queue all of them up before waiting on any
+	// response. That will require some investigation to make sure there
+	// aren't failure modes where a blocking write to the channel of requests
+	// could hang indefinitely and cause this goroutine to leak...
+	for _, req := range reqs {
+		if _, err := c.request(ctx, opSetWatches, req, &setWatchesResponse{}, nil); err != nil {
+			c.logf("Failed to set previous watches: %v", err)
+			return
 		}
-	}()
+	}
 }
 
 func (c *Conn) authenticate() error {
@@ -661,8 +771,8 @@ func (c *Conn) authenticate() error {
 	// Encode and send a connect request.
 	n, err := encodePacket(buf[4:], &connectRequest{
 		ProtocolVersion: protocolVersion,
-		LastZxidSeen:    c.lastZxid,
-		TimeOut:         c.sessionTimeoutMs,
+		LastZxidSeen:    c.lastZxid.Load(),
+		TimeOut:         c.sessionTimeoutMs.Load(),
 		SessionID:       c.SessionID(),
 		Passwd:          c.passwd,
 	})
@@ -681,36 +791,26 @@ func (c *Conn) authenticate() error {
 
 	// Receive and decode a connect response.
 	c.conn.SetReadDeadline(time.Now().Add(c.recvTimeout * 10))
-	_, err = io.ReadFull(c.conn, buf[:4])
+	frame, err := c.readFrame(c.conn, buf)
 	c.conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		return err
 	}
 
-	blen := int(binary.BigEndian.Uint32(buf[:4]))
-	if cap(buf) < blen {
-		buf = make([]byte, blen)
-	}
-
-	_, err = io.ReadFull(c.conn, buf[:blen])
-	if err != nil {
-		return err
-	}
-
 	r := connectResponse{}
-	_, err = decodePacket(buf[:blen], &r)
+	_, err = decodePacket(frame, &r)
 	if err != nil {
 		return err
 	}
 	if r.SessionID == 0 {
-		atomic.StoreInt64(&c.sessionID, int64(0))
+		c.sessionID.Store(0)
 		c.passwd = emptyPassword
-		c.lastZxid = 0
+		c.lastZxid.Store(0)
 		c.setState(StateExpired)
 		return ErrSessionExpired
 	}
 
-	atomic.StoreInt64(&c.sessionID, r.SessionID)
+	c.sessionID.Store(r.SessionID)
 	c.setTimeouts(r.TimeOut)
 	c.passwd = r.Passwd
 	c.setState(StateHasSession)
@@ -718,17 +818,24 @@ func (c *Conn) authenticate() error {
 	return nil
 }
 
-func (c *Conn) sendData(req *request) error {
+// sendData writes req to the connection. A non-nil error means the connection
+// is no longer usable; problems with the request itself are only reported to
+// whoever waits for it.
+func (c *Conn) sendData(ctx context.Context, req *request) error {
+	if req.settled.Load() {
+		return nil // the caller gave up before the request was sent
+	}
+
 	header := &requestHeader{req.xid, req.opcode}
 	n, err := encodePacket(c.buf[4:], header)
 	if err != nil {
-		req.recvChan <- response{-1, err}
+		req.fail(err)
 		return nil
 	}
 
 	n2, err := encodePacket(c.buf[4+n:], req.pkt)
 	if err != nil {
-		req.recvChan <- response{-1, err}
+		req.fail(err)
 		return nil
 	}
 
@@ -736,14 +843,11 @@ func (c *Conn) sendData(req *request) error {
 
 	binary.BigEndian.PutUint32(c.buf[:4], uint32(n))
 
-	c.requestsLock.Lock()
-	select {
-	case <-c.closeChan:
-		req.recvChan <- response{-1, ErrConnectionClosed}
-		c.requestsLock.Unlock()
+	if ctx.Err() != nil {
+		req.fail(ErrConnectionClosed)
 		return ErrConnectionClosed
-	default:
 	}
+	c.requestsLock.Lock()
 	c.requests[req.xid] = req
 	c.requestsLock.Unlock()
 
@@ -751,7 +855,8 @@ func (c *Conn) sendData(req *request) error {
 	_, err = c.conn.Write(c.buf[:n+4])
 	c.conn.SetWriteDeadline(time.Time{})
 	if err != nil {
-		req.recvChan <- response{-1, err}
+		c.takeRequest(req.xid)
+		req.fail(err)
 		c.conn.Close()
 		return err
 	}
@@ -759,14 +864,14 @@ func (c *Conn) sendData(req *request) error {
 	return nil
 }
 
-func (c *Conn) sendLoop() error {
+func (c *Conn) sendLoop(ctx context.Context) error {
 	pingTicker := time.NewTicker(c.pingInterval)
 	defer pingTicker.Stop()
 
 	for {
 		select {
 		case req := <-c.sendChan:
-			if err := c.sendData(req); err != nil {
+			if err := c.sendData(ctx, req); err != nil {
 				return err
 			}
 		case <-pingTicker.C:
@@ -784,100 +889,119 @@ func (c *Conn) sendLoop() error {
 				c.conn.Close()
 				return err
 			}
-		case <-c.closeChan:
+		case <-ctx.Done():
 			return nil
 		}
 	}
 }
 
+// readFrame reads one length-prefixed packet, into buf if it fits. The result is
+// only valid until buf is used again.
+func (c *Conn) readFrame(conn net.Conn, buf []byte) ([]byte, error) {
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		return nil, fmt.Errorf("failed to read from connection: %w", err)
+	}
+
+	// The length is a signed integer on the wire.
+	blen := int(int32(binary.BigEndian.Uint32(lenBuf[:])))
+	if blen < 0 {
+		return nil, fmt.Errorf("received packet from server with invalid length %d", blen)
+	}
+	if c.maxBufferSize > 0 && blen > c.maxBufferSize {
+		return nil, fmt.Errorf("received packet from server with length %d, which exceeds max buffer size %d", blen, c.maxBufferSize)
+	}
+	if blen > cap(buf) {
+		buf = make([]byte, blen)
+	}
+	buf = buf[:blen]
+
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		return nil, fmt.Errorf("failed to read packet from connection: %w", err)
+	}
+	return buf, nil
+}
+
+// responseHeaderSize is the encoded size of a responseHeader.
+const responseHeaderSize = 16
+
 func (c *Conn) recvLoop(conn net.Conn) error {
 	sz := bufferSize
-	if c.maxBufferSize > 0 && sz > c.maxBufferSize {
-		sz = c.maxBufferSize
+	if c.maxBufferSize > 0 {
+		sz = min(sz, c.maxBufferSize)
 	}
 	buf := make([]byte, sz)
 	for {
-		// package length
 		if err := conn.SetReadDeadline(time.Now().Add(c.recvTimeout)); err != nil {
-			c.logger.Printf("failed to set connection deadline: %v", err)
+			c.logf("failed to set connection deadline: %v", err)
 		}
-		_, err := io.ReadFull(conn, buf[:4])
-		if err != nil {
-			return fmt.Errorf("failed to read from connection: %v", err)
-		}
-
-		blen := int(binary.BigEndian.Uint32(buf[:4]))
-		if cap(buf) < blen {
-			if c.maxBufferSize > 0 && blen > c.maxBufferSize {
-				return fmt.Errorf("received packet from server with length %d, which exceeds max buffer size %d", blen, c.maxBufferSize)
-			}
-			buf = make([]byte, blen)
-		}
-
-		_, err = io.ReadFull(conn, buf[:blen])
+		frame, err := c.readFrame(conn, buf)
 		conn.SetReadDeadline(time.Time{})
 		if err != nil {
 			return err
 		}
-
-		res := responseHeader{}
-		_, err = decodePacket(buf[:16], &res)
-		if err != nil {
-			return err
+		if cap(frame) > cap(buf) {
+			buf = frame // keep the bigger buffer
+		}
+		if len(frame) < responseHeaderSize {
+			return fmt.Errorf("received packet from server with length %d, which is too short for a response header", len(frame))
 		}
 
-		if res.Xid == -1 {
-			res := &watcherEvent{}
-			_, err = decodePacket(buf[16:blen], res)
-			if err != nil {
+		res := responseHeader{}
+		if _, err := decodePacket(frame[:responseHeaderSize], &res); err != nil {
+			return err
+		}
+		body := frame[responseHeaderSize:]
+
+		switch {
+		case res.Xid == -1:
+			we := &watcherEvent{}
+			if _, err := decodePacket(body, we); err != nil {
 				return err
 			}
 			ev := Event{
-				Type:  res.Type,
-				State: res.State,
-				Path:  res.Path,
+				Type:  we.Type,
+				State: we.State,
+				Path:  we.Path,
 				Err:   nil,
 			}
 			c.sendEvent(ev)
 			c.notifyWatches(ev)
-		} else if res.Xid == -2 {
+		case res.Xid == -2:
 			// Ping response. Ignore.
-		} else if res.Xid < 0 {
-			c.logger.Printf("Xid < 0 (%d) but not ping or watcher event", res.Xid)
-		} else {
+		case res.Xid < 0:
+			c.logf("Xid < 0 (%d) but not ping or watcher event", res.Xid)
+		default:
 			if res.Zxid > 0 {
-				c.lastZxid = res.Zxid
+				c.lastZxid.Store(res.Zxid)
 			}
 
-			c.requestsLock.Lock()
-			req, ok := c.requests[res.Xid]
-			if ok {
-				delete(c.requests, res.Xid)
-			}
-			c.requestsLock.Unlock()
-
+			req, ok := c.takeRequest(res.Xid)
 			if !ok {
-				c.logger.Printf("Response for unknown request with xid %d", res.Xid)
-			} else {
+				c.logf("Response for unknown request with xid %d", res.Xid)
+				continue
+			}
+			// Leave recvStruct alone if the caller has given up on the request.
+			if req.settle() {
 				if res.Err != 0 {
 					err = res.Err.toError()
 				} else {
-					_, err = decodePacket(buf[16:blen], req.recvStruct)
+					_, err = decodePacket(body, req.recvStruct)
 				}
 				if req.recvFunc != nil {
 					req.recvFunc(req, &res, err)
 				}
-				req.recvChan <- response{res.Zxid, err}
-				if req.opcode == opClose {
-					return io.EOF
-				}
+				req.recvChan <- err
+			}
+			if req.opcode == opClose {
+				return io.EOF
 			}
 		}
 	}
 }
 
 func (c *Conn) nextXid() int32 {
-	return int32(atomic.AddUint32(&c.xid, 1) & 0x7fffffff)
+	return int32(c.xid.Add(1) & 0x7fffffff)
 }
 
 func (c *Conn) addWatcher(path string, watchType watchType) <-chan Event {
@@ -890,62 +1014,56 @@ func (c *Conn) addWatcher(path string, watchType watchType) <-chan Event {
 	return ch
 }
 
-func (c *Conn) queueRequest(opcode int32, req interface{}, res interface{}, recvFunc func(*request, *responseHeader, error)) <-chan response {
-	rq := &request{
-		xid:        c.nextXid(),
-		opcode:     opcode,
-		pkt:        req,
-		recvStruct: res,
-		recvChan:   make(chan response, 2),
-		recvFunc:   recvFunc,
+// request sends a request and waits for its outcome. It gives up when ctx is
+// done or the client is closed, in which case the server may or may not process
+// the request.
+//
+// ok reports whether res was filled in by the server's response, if only
+// partially because of an error.
+func (c *Conn) request(ctx context.Context, opcode int32, req, res any, recvFunc func(*request, *responseHeader, error)) (ok bool, err error) {
+	// Don't leave it to chance whether a request that can't succeed is sent.
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-
-	switch opcode {
-	case opClose:
-		// always attempt to send close ops.
-		select {
-		case c.sendChan <- rq:
-		case <-time.After(c.connectTimeout * 2):
-			c.logger.Printf("gave up trying to send opClose to server")
-			rq.recvChan <- response{-1, ErrConnectionClosed}
-		}
-	default:
-		// otherwise avoid deadlocks for dumb clients who aren't aware that
-		// the ZK connection is closed yet.
-		select {
-		case <-c.shouldQuit:
-			rq.recvChan <- response{-1, ErrConnectionClosed}
-		case c.sendChan <- rq:
-			// check for a tie
-			select {
-			case <-c.shouldQuit:
-				// maybe the caller gets this, maybe not- we tried.
-				rq.recvChan <- response{-1, ErrConnectionClosed}
-			default:
-			}
-		}
-	}
-	return rq.recvChan
-}
-
-func (c *Conn) request(opcode int32, req interface{}, res interface{}, recvFunc func(*request, *responseHeader, error)) (int64, error) {
-	recv := c.queueRequest(opcode, req, res, recvFunc)
 	select {
-	case r := <-recv:
-		return r.zxid, r.err
 	case <-c.shouldQuit:
-		// queueRequest() can be racy, double-check for the race here and avoid
-		// a potential data-race. otherwise the client of this func may try to
-		// access `res` fields concurrently w/ the async response processor.
-		// NOTE: callers of this func should check for (at least) ErrConnectionClosed
-		// and avoid accessing fields of the response object if such error is present.
-		return -1, ErrConnectionClosed
+		return false, ErrConnectionClosed
+	default:
+	}
+
+	rq := newRequest(c.nextXid(), opcode, req, res, recvFunc)
+
+	sendChan := c.sendChan
+	for {
+		var giveUp error
+		select {
+		case sendChan <- rq:
+			sendChan = nil // sent, only wait from now on
+			continue
+		case err := <-rq.recvChan:
+			return !errors.Is(err, ErrConnectionClosed), err
+		case <-ctx.Done():
+			giveUp = ctx.Err()
+		case <-c.shouldQuit:
+			giveUp = ErrConnectionClosed
+		}
+		if rq.settle() {
+			return false, giveUp
+		}
+		// Too late to give up, the outcome is being delivered right now.
+		err := <-rq.recvChan
+		return !errors.Is(err, ErrConnectionClosed), err
 	}
 }
 
 // AddAuth adds an authentication config to the connection.
 func (c *Conn) AddAuth(scheme string, auth []byte) error {
-	_, err := c.request(opSetAuth, &setAuthRequest{Type: 0, Scheme: scheme, Auth: auth}, &setAuthResponse{}, nil)
+	return c.AddAuthContext(context.Background(), scheme, auth)
+}
+
+// AddAuthContext is like AddAuth, but gives up when ctx is done.
+func (c *Conn) AddAuthContext(ctx context.Context, scheme string, auth []byte) error {
+	_, err := c.request(ctx, opSetAuth, &setAuthRequest{Type: 0, Scheme: scheme, Auth: auth}, &setAuthResponse{}, nil)
 
 	if err != nil {
 		return err
@@ -972,13 +1090,18 @@ func (c *Conn) AddAuth(scheme string, auth []byte) error {
 
 // Children returns the children of a znode.
 func (c *Conn) Children(path string) ([]string, *Stat, error) {
+	return c.ChildrenContext(context.Background(), path)
+}
+
+// ChildrenContext is like Children, but gives up when ctx is done.
+func (c *Conn) ChildrenContext(ctx context.Context, path string) ([]string, *Stat, error) {
 	if err := validatePath(path, false); err != nil {
 		return nil, nil, err
 	}
 
 	res := &getChildren2Response{}
-	_, err := c.request(opGetChildren2, &getChildren2Request{Path: path, Watch: false}, res, nil)
-	if err == ErrConnectionClosed {
+	ok, err := c.request(ctx, opGetChildren2, &getChildren2Request{Path: path, Watch: false}, res, nil)
+	if !ok {
 		return nil, nil, err
 	}
 	return res.Children, &res.Stat, err
@@ -986,13 +1109,18 @@ func (c *Conn) Children(path string) ([]string, *Stat, error) {
 
 // ChildrenW returns the children of a znode and sets a watch.
 func (c *Conn) ChildrenW(path string) ([]string, *Stat, <-chan Event, error) {
+	return c.ChildrenWContext(context.Background(), path)
+}
+
+// ChildrenWContext is like ChildrenW, but gives up when ctx is done.
+func (c *Conn) ChildrenWContext(ctx context.Context, path string) ([]string, *Stat, <-chan Event, error) {
 	if err := validatePath(path, false); err != nil {
 		return nil, nil, nil, err
 	}
 
 	var ech <-chan Event
 	res := &getChildren2Response{}
-	_, err := c.request(opGetChildren2, &getChildren2Request{Path: path, Watch: true}, res, func(req *request, res *responseHeader, err error) {
+	_, err := c.request(ctx, opGetChildren2, &getChildren2Request{Path: path, Watch: true}, res, func(req *request, res *responseHeader, err error) {
 		if err == nil {
 			ech = c.addWatcher(path, watchTypeChild)
 		}
@@ -1005,13 +1133,18 @@ func (c *Conn) ChildrenW(path string) ([]string, *Stat, <-chan Event, error) {
 
 // Get gets the contents of a znode.
 func (c *Conn) Get(path string) ([]byte, *Stat, error) {
+	return c.GetContext(context.Background(), path)
+}
+
+// GetContext is like Get, but gives up when ctx is done.
+func (c *Conn) GetContext(ctx context.Context, path string) ([]byte, *Stat, error) {
 	if err := validatePath(path, false); err != nil {
 		return nil, nil, err
 	}
 
 	res := &getDataResponse{}
-	_, err := c.request(opGetData, &getDataRequest{Path: path, Watch: false}, res, nil)
-	if err == ErrConnectionClosed {
+	ok, err := c.request(ctx, opGetData, &getDataRequest{Path: path, Watch: false}, res, nil)
+	if !ok {
 		return nil, nil, err
 	}
 	return res.Data, &res.Stat, err
@@ -1019,13 +1152,18 @@ func (c *Conn) Get(path string) ([]byte, *Stat, error) {
 
 // GetW returns the contents of a znode and sets a watch
 func (c *Conn) GetW(path string) ([]byte, *Stat, <-chan Event, error) {
+	return c.GetWContext(context.Background(), path)
+}
+
+// GetWContext is like GetW, but gives up when ctx is done.
+func (c *Conn) GetWContext(ctx context.Context, path string) ([]byte, *Stat, <-chan Event, error) {
 	if err := validatePath(path, false); err != nil {
 		return nil, nil, nil, err
 	}
 
 	var ech <-chan Event
 	res := &getDataResponse{}
-	_, err := c.request(opGetData, &getDataRequest{Path: path, Watch: true}, res, func(req *request, res *responseHeader, err error) {
+	_, err := c.request(ctx, opGetData, &getDataRequest{Path: path, Watch: true}, res, func(req *request, res *responseHeader, err error) {
 		if err == nil {
 			ech = c.addWatcher(path, watchTypeData)
 		}
@@ -1038,13 +1176,18 @@ func (c *Conn) GetW(path string) ([]byte, *Stat, <-chan Event, error) {
 
 // Set updates the contents of a znode.
 func (c *Conn) Set(path string, data []byte, version int32) (*Stat, error) {
+	return c.SetContext(context.Background(), path, data, version)
+}
+
+// SetContext is like Set, but gives up when ctx is done.
+func (c *Conn) SetContext(ctx context.Context, path string, data []byte, version int32) (*Stat, error) {
 	if err := validatePath(path, false); err != nil {
 		return nil, err
 	}
 
 	res := &setDataResponse{}
-	_, err := c.request(opSetData, &SetDataRequest{path, data, version}, res, nil)
-	if err == ErrConnectionClosed {
+	ok, err := c.request(ctx, opSetData, &SetDataRequest{path, data, version}, res, nil)
+	if !ok {
 		return nil, err
 	}
 	return &res.Stat, err
@@ -1055,6 +1198,11 @@ func (c *Conn) Set(path string, data []byte, version int32) (*Stat, error) {
 // same as the input, for example when creating a sequence znode the returned path
 // will be the input path with a sequence number appended.
 func (c *Conn) Create(path string, data []byte, flags int32, acl []ACL) (string, error) {
+	return c.CreateContext(context.Background(), path, data, flags, acl)
+}
+
+// CreateContext is like Create, but gives up when ctx is done.
+func (c *Conn) CreateContext(ctx context.Context, path string, data []byte, flags int32, acl []ACL) (string, error) {
 	createMode, err := parseCreateMode(flags)
 	if err != nil {
 		return "", err
@@ -1069,8 +1217,8 @@ func (c *Conn) Create(path string, data []byte, flags int32, acl []ACL) (string,
 	}
 
 	res := &createResponse{}
-	_, err = c.request(createOpCode(createMode), &CreateRequest{path, data, acl, createMode.flag}, res, nil)
-	if err == ErrConnectionClosed {
+	ok, err := c.request(ctx, createOpCode(createMode), &CreateRequest{path, data, acl, createMode.flag}, res, nil)
+	if !ok {
 		return "", err
 	}
 	return res.Path, err
@@ -1081,6 +1229,11 @@ func (c *Conn) Create(path string, data []byte, flags int32, acl []ACL) (string,
 // Containers cannot be ephemeral or sequential, or have TTLs.
 // Ensure that we reject flags for TTL, Sequence, and Ephemeral.
 func (c *Conn) CreateContainer(path string, data []byte, flag int32, acl []ACL) (string, error) {
+	return c.CreateContainerContext(context.Background(), path, data, flag, acl)
+}
+
+// CreateContainerContext is like CreateContainer, but gives up when ctx is done.
+func (c *Conn) CreateContainerContext(ctx context.Context, path string, data []byte, flag int32, acl []ACL) (string, error) {
 	createMode, err := parseCreateMode(flag)
 	if err != nil {
 		return "", err
@@ -1095,12 +1248,17 @@ func (c *Conn) CreateContainer(path string, data []byte, flag int32, acl []ACL) 
 	}
 
 	res := &createResponse{}
-	_, err = c.request(opCreateContainer, &CreateRequest{path, data, acl, createMode.flag}, res, nil)
+	_, err = c.request(ctx, opCreateContainer, &CreateRequest{path, data, acl, createMode.flag}, res, nil)
 	return res.Path, err
 }
 
 // CreateTTL creates a TTL znode, which will be automatically deleted by server after the TTL.
 func (c *Conn) CreateTTL(path string, data []byte, flag int32, acl []ACL, ttl time.Duration) (string, error) {
+	return c.CreateTTLContext(context.Background(), path, data, flag, acl, ttl)
+}
+
+// CreateTTLContext is like CreateTTL, but gives up when ctx is done.
+func (c *Conn) CreateTTLContext(ctx context.Context, path string, data []byte, flag int32, acl []ACL, ttl time.Duration) (string, error) {
 	createMode, err := parseCreateMode(flag)
 	if err != nil {
 		return "", err
@@ -1115,7 +1273,7 @@ func (c *Conn) CreateTTL(path string, data []byte, flag int32, acl []ACL, ttl ti
 	}
 
 	res := &createResponse{}
-	_, err = c.request(opCreateTTL, &CreateTTLRequest{path, data, acl, createMode.flag, ttl.Milliseconds()}, res, nil)
+	_, err = c.request(ctx, opCreateTTL, &CreateTTLRequest{path, data, acl, createMode.flag, ttl.Milliseconds()}, res, nil)
 	return res.Path, err
 }
 
@@ -1124,43 +1282,53 @@ func (c *Conn) CreateTTL(path string, data []byte, flag int32, acl []ACL, ttl ti
 // ephemeral node still exists. Therefore, on reconnect we need to check if a node
 // with a GUID generated on create exists.
 func (c *Conn) CreateProtectedEphemeralSequential(path string, data []byte, acl []ACL) (string, error) {
+	return c.CreateProtectedEphemeralSequentialContext(context.Background(), path, data, acl)
+}
+
+// CreateProtectedEphemeralSequentialContext is like
+// CreateProtectedEphemeralSequential, but gives up when ctx is done. If the
+// node may have been created by then, it is removed in the background.
+func (c *Conn) CreateProtectedEphemeralSequentialContext(ctx context.Context, path string, data []byte, acl []ACL) (string, error) {
 	if err := validatePath(path, true); err != nil {
 		return "", err
 	}
 
 	var guid [16]byte
-	_, err := io.ReadFull(rand.Reader, guid[:16])
-	if err != nil {
-		return "", err
+	rand.Read(guid[:]) // never fails
+
+	// path is valid, so it contains at least one slash.
+	slash := strings.LastIndex(path, "/")
+	dir, name := path[:slash], path[slash+1:]
+	protectedName := protectedPrefix + hex.EncodeToString(guid[:]) + "-" + name
+	// The parent in a form that is a valid path by itself.
+	parent := dir
+	if parent == "" {
+		parent = "/"
 	}
-	guidStr := fmt.Sprintf("%x", guid)
 
-	parts := strings.Split(path, "/")
-	parts[len(parts)-1] = fmt.Sprintf("%s%s-%s", protectedPrefix, guidStr, parts[len(parts)-1])
-	rootPath := strings.Join(parts[:len(parts)-1], "/")
-	protectedPath := strings.Join(parts, "/")
-
-	var newPath string
-	for i := 0; i < 3; i++ {
-		newPath, err = c.Create(protectedPath, data, FlagEphemeral|FlagSequence, acl)
-		switch err {
-		case ErrSessionExpired:
+	var err error
+	for range 3 {
+		var newPath string
+		newPath, err = c.CreateContext(ctx, dir+"/"+protectedName, data, FlagEphemeral|FlagSequence, acl)
+		switch {
+		case err == nil:
+			return newPath, nil
+		case errors.Is(err, ErrSessionExpired):
 			// No need to search for the node since it can't exist. Just try again.
-		case ErrConnectionClosed:
-			children, _, err := c.Children(rootPath)
+		case errors.Is(err, ErrConnectionClosed):
+			children, _, err := c.ChildrenContext(ctx, parent)
 			if err != nil {
+				c.removeAbandoned(parent, protectedName)
 				return "", err
 			}
-			for _, p := range children {
-				parts := strings.Split(p, "/")
-				if pth := parts[len(parts)-1]; strings.HasPrefix(pth, protectedPrefix) {
-					if g := pth[len(protectedPrefix) : len(protectedPrefix)+32]; g == guidStr {
-						return rootPath + "/" + p, nil
-					}
+			for _, child := range children {
+				if strings.HasPrefix(child, protectedName) {
+					return dir + "/" + child, nil
 				}
 			}
-		case nil:
-			return newPath, nil
+		case ctx.Err() != nil:
+			c.removeAbandoned(parent, protectedName)
+			return "", err
 		default:
 			return "", err
 		}
@@ -1168,29 +1336,83 @@ func (c *Conn) CreateProtectedEphemeralSequential(path string, data []byte, acl 
 	return "", err
 }
 
+// removeAbandoned deletes, in the background, the ephemeral children of parent
+// whose names start with prefix. It is for nodes whose creator gave up on them,
+// which would otherwise stay around for as long as the session does.
+func (c *Conn) removeAbandoned(parent, prefix string) {
+	remove := func(ctx context.Context) error {
+		children, _, err := c.ChildrenContext(ctx, parent)
+		if err != nil {
+			return err
+		}
+		for _, child := range children {
+			if !strings.HasPrefix(child, prefix) {
+				continue
+			}
+			err := c.DeleteContext(ctx, strings.TrimSuffix(parent, "/")+"/"+child, -1)
+			if err != nil && !errors.Is(err, ErrNoNode) {
+				return err
+			}
+		}
+		return nil
+	}
+
+	go func() {
+		// If the server can't be reached for this long, it expires the session
+		// and removes the nodes itself.
+		timeout := time.Duration(c.sessionTimeoutMs.Load()) * time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		for {
+			err := remove(ctx)
+			if err == nil || errors.Is(err, ErrNoNode) || errors.Is(err, ErrNoAuth) || errors.Is(err, ErrSessionExpired) {
+				return
+			}
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-ctx.Done():
+				c.logf("failed to remove abandoned node %q below %q: %v", prefix, parent, err)
+				return
+			case <-c.shouldQuit:
+				return // ends the session, and the nodes with it
+			}
+		}
+	}()
+}
+
 // Delete deletes a znode.
 func (c *Conn) Delete(path string, version int32) error {
+	return c.DeleteContext(context.Background(), path, version)
+}
+
+// DeleteContext is like Delete, but gives up when ctx is done.
+func (c *Conn) DeleteContext(ctx context.Context, path string, version int32) error {
 	if err := validatePath(path, false); err != nil {
 		return err
 	}
 
-	_, err := c.request(opDelete, &DeleteRequest{path, version}, &deleteResponse{}, nil)
+	_, err := c.request(ctx, opDelete, &DeleteRequest{path, version}, &deleteResponse{}, nil)
 	return err
 }
 
 // Exists tells the existence of a znode.
 func (c *Conn) Exists(path string) (bool, *Stat, error) {
+	return c.ExistsContext(context.Background(), path)
+}
+
+// ExistsContext is like Exists, but gives up when ctx is done.
+func (c *Conn) ExistsContext(ctx context.Context, path string) (bool, *Stat, error) {
 	if err := validatePath(path, false); err != nil {
 		return false, nil, err
 	}
 
 	res := &existsResponse{}
-	_, err := c.request(opExists, &existsRequest{Path: path, Watch: false}, res, nil)
-	if err == ErrConnectionClosed {
+	ok, err := c.request(ctx, opExists, &existsRequest{Path: path, Watch: false}, res, nil)
+	if !ok {
 		return false, nil, err
 	}
 	exists := true
-	if err == ErrNoNode {
+	if errors.Is(err, ErrNoNode) {
 		exists = false
 		err = nil
 	}
@@ -1199,21 +1421,26 @@ func (c *Conn) Exists(path string) (bool, *Stat, error) {
 
 // ExistsW tells the existence of a znode and sets a watch.
 func (c *Conn) ExistsW(path string) (bool, *Stat, <-chan Event, error) {
+	return c.ExistsWContext(context.Background(), path)
+}
+
+// ExistsWContext is like ExistsW, but gives up when ctx is done.
+func (c *Conn) ExistsWContext(ctx context.Context, path string) (bool, *Stat, <-chan Event, error) {
 	if err := validatePath(path, false); err != nil {
 		return false, nil, nil, err
 	}
 
 	var ech <-chan Event
 	res := &existsResponse{}
-	_, err := c.request(opExists, &existsRequest{Path: path, Watch: true}, res, func(req *request, res *responseHeader, err error) {
+	_, err := c.request(ctx, opExists, &existsRequest{Path: path, Watch: true}, res, func(req *request, res *responseHeader, err error) {
 		if err == nil {
 			ech = c.addWatcher(path, watchTypeData)
-		} else if err == ErrNoNode {
+		} else if errors.Is(err, ErrNoNode) {
 			ech = c.addWatcher(path, watchTypeExist)
 		}
 	})
 	exists := true
-	if err == ErrNoNode {
+	if errors.Is(err, ErrNoNode) {
 		exists = false
 		err = nil
 	}
@@ -1225,13 +1452,18 @@ func (c *Conn) ExistsW(path string) (bool, *Stat, <-chan Event, error) {
 
 // GetACL gets the ACLs of a znode.
 func (c *Conn) GetACL(path string) ([]ACL, *Stat, error) {
+	return c.GetACLContext(context.Background(), path)
+}
+
+// GetACLContext is like GetACL, but gives up when ctx is done.
+func (c *Conn) GetACLContext(ctx context.Context, path string) ([]ACL, *Stat, error) {
 	if err := validatePath(path, false); err != nil {
 		return nil, nil, err
 	}
 
 	res := &getAclResponse{}
-	_, err := c.request(opGetAcl, &getAclRequest{Path: path}, res, nil)
-	if err == ErrConnectionClosed {
+	ok, err := c.request(ctx, opGetAcl, &getAclRequest{Path: path}, res, nil)
+	if !ok {
 		return nil, nil, err
 	}
 	return res.Acl, &res.Stat, err
@@ -1239,13 +1471,18 @@ func (c *Conn) GetACL(path string) ([]ACL, *Stat, error) {
 
 // SetACL updates the ACLs of a znode.
 func (c *Conn) SetACL(path string, acl []ACL, version int32) (*Stat, error) {
+	return c.SetACLContext(context.Background(), path, acl, version)
+}
+
+// SetACLContext is like SetACL, but gives up when ctx is done.
+func (c *Conn) SetACLContext(ctx context.Context, path string, acl []ACL, version int32) (*Stat, error) {
 	if err := validatePath(path, false); err != nil {
 		return nil, err
 	}
 
 	res := &setAclResponse{}
-	_, err := c.request(opSetAcl, &setAclRequest{Path: path, Acl: acl, Version: version}, res, nil)
-	if err == ErrConnectionClosed {
+	ok, err := c.request(ctx, opSetAcl, &setAclRequest{Path: path, Acl: acl, Version: version}, res, nil)
+	if !ok {
 		return nil, err
 	}
 	return &res.Stat, err
@@ -1255,13 +1492,18 @@ func (c *Conn) SetACL(path string, acl []ACL, version int32) (*Stat, error) {
 // you may need it if you want identical views of ZooKeeper data for 2 client instances.
 // Please refer to the "Consistency Guarantees" section of ZK document for more details.
 func (c *Conn) Sync(path string) (string, error) {
+	return c.SyncContext(context.Background(), path)
+}
+
+// SyncContext is like Sync, but gives up when ctx is done.
+func (c *Conn) SyncContext(ctx context.Context, path string) (string, error) {
 	if err := validatePath(path, false); err != nil {
 		return "", err
 	}
 
 	res := &syncResponse{}
-	_, err := c.request(opSync, &syncRequest{Path: path}, res, nil)
-	if err == ErrConnectionClosed {
+	ok, err := c.request(ctx, opSync, &syncRequest{Path: path}, res, nil)
+	if !ok {
 		return "", err
 	}
 	return res.Path, err
@@ -1277,7 +1519,12 @@ type MultiResponse struct {
 // Multi executes multiple ZooKeeper operations or none of them. The provided
 // ops must be one of *CreateRequest, *DeleteRequest, *SetDataRequest, or
 // *CheckVersionRequest.
-func (c *Conn) Multi(ops ...interface{}) ([]MultiResponse, error) {
+func (c *Conn) Multi(ops ...any) ([]MultiResponse, error) {
+	return c.MultiContext(context.Background(), ops...)
+}
+
+// MultiContext is like Multi, but gives up when ctx is done.
+func (c *Conn) MultiContext(ctx context.Context, ops ...any) ([]MultiResponse, error) {
 	req := &multiRequest{
 		Ops:        make([]multiRequestOp, 0, len(ops)),
 		DoneHeader: multiHeader{Type: -1, Done: true, Err: -1},
@@ -1299,8 +1546,8 @@ func (c *Conn) Multi(ops ...interface{}) ([]MultiResponse, error) {
 		req.Ops = append(req.Ops, multiRequestOp{multiHeader{opCode, false, -1}, op})
 	}
 	res := &multiResponse{}
-	_, err := c.request(opMulti, req, res, nil)
-	if err == ErrConnectionClosed {
+	ok, err := c.request(ctx, opMulti, req, res, nil)
+	if !ok {
 		return nil, err
 	}
 	mr := make([]MultiResponse, len(res.Ops))
@@ -1317,6 +1564,11 @@ func (c *Conn) Multi(ops ...interface{}) ([]MultiResponse, error) {
 //
 // Returns the new configuration znode stat.
 func (c *Conn) IncrementalReconfig(joining, leaving []string, version int64) (*Stat, error) {
+	return c.IncrementalReconfigContext(context.Background(), joining, leaving, version)
+}
+
+// IncrementalReconfigContext is like IncrementalReconfig, but gives up when ctx is done.
+func (c *Conn) IncrementalReconfigContext(ctx context.Context, joining, leaving []string, version int64) (*Stat, error) {
 	// TODO: validate the shape of the member string to give early feedback.
 	request := &reconfigRequest{
 		JoiningServers: []byte(strings.Join(joining, ",")),
@@ -1324,7 +1576,7 @@ func (c *Conn) IncrementalReconfig(joining, leaving []string, version int64) (*S
 		CurConfigId:    version,
 	}
 
-	return c.internalReconfig(request)
+	return c.internalReconfig(ctx, request)
 }
 
 // Reconfig is the non-incremental update functionality for Zookeeper where the list provided
@@ -1334,17 +1586,22 @@ func (c *Conn) IncrementalReconfig(joining, leaving []string, version int64) (*S
 //
 // Returns the new configuration znode stat.
 func (c *Conn) Reconfig(members []string, version int64) (*Stat, error) {
+	return c.ReconfigContext(context.Background(), members, version)
+}
+
+// ReconfigContext is like Reconfig, but gives up when ctx is done.
+func (c *Conn) ReconfigContext(ctx context.Context, members []string, version int64) (*Stat, error) {
 	request := &reconfigRequest{
 		NewMembers:  []byte(strings.Join(members, ",")),
 		CurConfigId: version,
 	}
 
-	return c.internalReconfig(request)
+	return c.internalReconfig(ctx, request)
 }
 
-func (c *Conn) internalReconfig(request *reconfigRequest) (*Stat, error) {
+func (c *Conn) internalReconfig(ctx context.Context, request *reconfigRequest) (*Stat, error) {
 	response := &reconfigReponse{}
-	_, err := c.request(opReconfig, request, response, nil)
+	_, err := c.request(ctx, opReconfig, request, response, nil)
 	return &response.Stat, err
 }
 
@@ -1355,59 +1612,47 @@ func (c *Conn) Server() string {
 	return c.server
 }
 
+// resendZkAuth re-submits all credentials. ctx is done when the current
+// connection is lost.
 func resendZkAuth(ctx context.Context, c *Conn) error {
-	shouldCancel := func() bool {
-		select {
-		case <-c.shouldQuit:
-			return true
-		case <-c.closeChan:
-			return true
-		default:
-			return false
-		}
-	}
-
 	c.credsMu.Lock()
 	defer c.credsMu.Unlock()
 
-	if c.logInfo {
-		c.logger.Printf("re-submitting `%d` credentials after reconnect", len(c.creds))
-	}
+	c.infof("re-submitting `%d` credentials after reconnect", len(c.creds))
 
 	for _, cred := range c.creds {
-		// return early before attempting to send request.
-		if shouldCancel() {
+		select {
+		case <-ctx.Done():
 			return nil
+		case <-c.shouldQuit:
+			return nil
+		default:
 		}
+
 		// do not use the public API for auth since it depends on the send/recv loops
 		// that are waiting for this to return
-		resChan, err := c.sendRequest(
+		rq := newRequest(
+			c.nextXid(),
 			opSetAuth,
-			&setAuthRequest{Type: 0,
-				Scheme: cred.scheme,
-				Auth:   cred.auth,
-			},
+			&setAuthRequest{Type: 0, Scheme: cred.scheme, Auth: cred.auth},
 			&setAuthResponse{},
 			nil, /* recvFunc*/
 		)
-		if err != nil {
-			return fmt.Errorf("failed to send auth request: %v", err)
+		if err := c.sendData(ctx, rq); err != nil {
+			return fmt.Errorf("failed to send auth request: %w", err)
 		}
 
-		var res response
 		select {
-		case res = <-resChan:
-		case <-c.closeChan:
-			c.logger.Printf("recv closed, cancel re-submitting credentials")
+		case err := <-rq.recvChan:
+			if err != nil {
+				return fmt.Errorf("failed connection setAuth request: %w", err)
+			}
+		case <-ctx.Done():
+			c.logf("recv closed, cancel re-submitting credentials")
 			return nil
 		case <-c.shouldQuit:
-			c.logger.Printf("should quit, cancel re-submitting credentials")
+			c.logf("should quit, cancel re-submitting credentials")
 			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		if res.err != nil {
-			return fmt.Errorf("failed connection setAuth request: %v", res.err)
 		}
 	}
 
