@@ -124,7 +124,27 @@ var (
 	ErrSessionMoved            = errors.New("zk: session moved to another server, so operation is ignored")
 	ErrReconfigDisabled        = errors.New("attempts to perform a reconfiguration operation when reconfiguration feature is disabled")
 	ErrBadArguments            = errors.New("invalid arguments")
-	// ErrInvalidCallback         = errors.New("zk: invalid callback specified")
+
+	// Errors that are rarely seen by clients.
+	ErrSystemError                  = errors.New("zk: system error")
+	ErrRuntimeInconsistency         = errors.New("zk: runtime inconsistency")
+	ErrDataInconsistency            = errors.New("zk: data inconsistency")
+	ErrConnectionLoss               = errors.New("zk: server lost a connection")
+	ErrMarshallingError             = errors.New("zk: error while marshalling or unmarshalling data")
+	ErrUnimplemented                = errors.New("zk: operation is not implemented by the server")
+	ErrOperationTimeout             = errors.New("zk: operation timed out on the server")
+	ErrInvalidState                 = errors.New("zk: invalid state")
+	ErrUnknownSession               = errors.New("zk: unknown session")
+	ErrNewConfigNoQuorum            = errors.New("zk: no quorum of the new configuration is connected and up to date with the leader")
+	ErrReconfigInProgress           = errors.New("zk: another reconfiguration is in progress")
+	ErrInvalidCallback              = errors.New("zk: invalid callback specified")
+	ErrNotReadOnly                  = errors.New("zk: not a read-only call")
+	ErrEphemeralOnLocalSession      = errors.New("zk: ephemeral node on a local session")
+	ErrNoWatcher                    = errors.New("zk: no such watcher")
+	ErrRequestTimeout               = errors.New("zk: request timed out on the server")
+	ErrSessionClosedRequireSaslAuth = errors.New("zk: session closed because the client must authenticate using SASL")
+	ErrQuotaExceeded                = errors.New("zk: quota has been exceeded")
+	ErrThrottledOp                  = errors.New("zk: operation was throttled due to high load")
 
 	errCodeToError = map[ErrCode]error{
 		0:                          nil,
@@ -136,14 +156,33 @@ var (
 		errNodeExists:              ErrNodeExists,
 		errNotEmpty:                ErrNotEmpty,
 		errSessionExpired:          ErrSessionExpired,
-		// errInvalidCallback:         ErrInvalidCallback,
-		errInvalidAcl:        ErrInvalidACL,
-		errAuthFailed:        ErrAuthFailed,
-		errClosing:           ErrClosing,
-		errNothing:           ErrNothing,
-		errSessionMoved:      ErrSessionMoved,
-		errZReconfigDisabled: ErrReconfigDisabled,
-		errBadArguments:      ErrBadArguments,
+		errInvalidCallback:         ErrInvalidCallback,
+		errInvalidAcl:              ErrInvalidACL,
+		errAuthFailed:              ErrAuthFailed,
+		errClosing:                 ErrClosing,
+		errNothing:                 ErrNothing,
+		errSessionMoved:            ErrSessionMoved,
+		errZReconfigDisabled:       ErrReconfigDisabled,
+		errBadArguments:            ErrBadArguments,
+
+		errSystemError:                  ErrSystemError,
+		errRuntimeInconsistency:         ErrRuntimeInconsistency,
+		errDataInconsistency:            ErrDataInconsistency,
+		errConnectionLoss:               ErrConnectionLoss,
+		errMarshallingError:             ErrMarshallingError,
+		errUnimplemented:                ErrUnimplemented,
+		errOperationTimeout:             ErrOperationTimeout,
+		errInvalidState:                 ErrInvalidState,
+		errUnknownSession:               ErrUnknownSession,
+		errNewConfigNoQuorum:            ErrNewConfigNoQuorum,
+		errReconfigInProgress:           ErrReconfigInProgress,
+		errNotReadOnly:                  ErrNotReadOnly,
+		errEphemeralOnLocalSession:      ErrEphemeralOnLocalSession,
+		errNoWatcher:                    ErrNoWatcher,
+		errRequestTimeout:               ErrRequestTimeout,
+		errSessionClosedRequireSaslAuth: ErrSessionClosedRequireSaslAuth,
+		errQuotaExceeded:                ErrQuotaExceeded,
+		errThrottledOp:                  ErrThrottledOp,
 	}
 )
 
@@ -157,15 +196,18 @@ func (e ErrCode) toError() error {
 const (
 	errOk = 0
 	// System and server-side errors
-	errSystemError          = -1
-	errRuntimeInconsistency = -2
-	errDataInconsistency    = -3
-	errConnectionLoss       = -4
-	errMarshallingError     = -5
-	errUnimplemented        = -6
-	errOperationTimeout     = -7
-	errBadArguments         = -8
-	errInvalidState         = -9
+	errSystemError          ErrCode = -1
+	errRuntimeInconsistency ErrCode = -2
+	errDataInconsistency    ErrCode = -3
+	errConnectionLoss       ErrCode = -4
+	errMarshallingError     ErrCode = -5
+	errUnimplemented        ErrCode = -6
+	errOperationTimeout     ErrCode = -7
+	errBadArguments         ErrCode = -8
+	errInvalidState         ErrCode = -9
+	errUnknownSession       ErrCode = -12
+	errNewConfigNoQuorum    ErrCode = -13
+	errReconfigInProgress   ErrCode = -14
 	// API errors
 	errAPIError                ErrCode = -100
 	errNoNode                  ErrCode = -101 // *
@@ -183,6 +225,14 @@ const (
 	errSessionMoved            ErrCode = -118
 	// Attempts to perform a reconfiguration operation when reconfiguration feature is disabled
 	errZReconfigDisabled ErrCode = -123
+
+	errNotReadOnly                  ErrCode = -119
+	errEphemeralOnLocalSession      ErrCode = -120
+	errNoWatcher                    ErrCode = -121
+	errRequestTimeout               ErrCode = -122
+	errSessionClosedRequireSaslAuth ErrCode = -124
+	errQuotaExceeded                ErrCode = -125
+	errThrottledOp                  ErrCode = -127
 )
 
 // Constants for ACL permissions
