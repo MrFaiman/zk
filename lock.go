@@ -3,6 +3,8 @@ package zk
 import (
 	"context"
 	"errors"
+	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -12,6 +14,8 @@ var (
 	ErrDeadlock = errors.New("zk: trying to acquire a lock twice")
 	// ErrNotLocked is returned by Unlock when trying to release a lock that has not first be acquired.
 	ErrNotLocked = errors.New("zk: not locked")
+	// ErrLockHeld is returned by TryLock when somebody else holds the lock, or is ahead in line for it.
+	ErrLockHeld = errors.New("zk: lock is held by another client")
 )
 
 // Lock is a mutual exclusion lock.
@@ -34,13 +38,18 @@ func NewLock(c *Conn, path string, acl []ACL) *Lock {
 	}
 }
 
+// lockNodeRegexp matches the names of lock nodes, up to the sequence number. The
+// second form is what the python client (kazoo) uses for its exclusive and
+// shared locks. The sequence number turns negative when the counter overflows.
+var lockNodeRegexp = regexp.MustCompile(`(?:(?:^|[-/])lock-|__r?lock__)(-?\d+)$`)
+
+// parseSeq returns the sequence number of a lock node.
 func parseSeq(path string) (int, error) {
-	parts := strings.Split(path, "lock-")
-	// python client uses a __LOCK__ prefix
-	if len(parts) == 1 {
-		parts = strings.Split(path, "__")
+	m := lockNodeRegexp.FindStringSubmatch(path)
+	if m == nil {
+		return 0, fmt.Errorf("zk: %q is not a lock node", path)
 	}
-	return strconv.Atoi(parts[len(parts)-1])
+	return strconv.Atoi(m[1])
 }
 
 // Lock attempts to acquire the lock. It works like LockWithData, but it doesn't
@@ -65,6 +74,23 @@ func (l *Lock) LockWithData(data []byte) error {
 // when ctx is done. The lock is not held if an error is returned; what is left
 // of the attempt on the server is removed in the background.
 func (l *Lock) LockWithDataContext(ctx context.Context, data []byte) error {
+	return l.lock(ctx, data, true)
+}
+
+// TryLock acquires the lock if it is free, and returns ErrLockHeld right away if
+// it isn't. If this instance already has the lock then ErrDeadlock is returned.
+func (l *Lock) TryLock() error {
+	return l.TryLockContext(context.Background())
+}
+
+// TryLockContext is like TryLock, but gives up when ctx is done.
+func (l *Lock) TryLockContext(ctx context.Context) error {
+	return l.lock(ctx, []byte{}, false)
+}
+
+// lock queues up for the lock. Unless wait is set, it only succeeds if there is
+// no queue.
+func (l *Lock) lock(ctx context.Context, data []byte, wait bool) error {
 	if l.lockPath != "" {
 		return ErrDeadlock
 	}
@@ -109,7 +135,14 @@ func (l *Lock) LockWithDataContext(ctx context.Context, data []byte) error {
 		return err
 	}
 
-	if err := l.wait(ctx, seq); err != nil {
+	if err := l.wait(ctx, seq, wait); err != nil {
+		if errors.Is(err, ErrLockHeld) {
+			// Don't return before the node is gone if that's possible, for the
+			// sake of others that only try.
+			if err := l.c.DeleteContext(ctx, path, -1); err == nil || errors.Is(err, ErrNoNode) {
+				return ErrLockHeld
+			}
+		}
 		// Leave the queue, or everybody behind this node waits for a lock that
 		// nobody holds.
 		l.c.removeAbandoned(l.path, strings.TrimPrefix(path, l.path+"/"))
@@ -122,8 +155,8 @@ func (l *Lock) LockWithDataContext(ctx context.Context, data []byte) error {
 }
 
 // wait blocks until the node with the given sequence number is the first in
-// line for the lock.
-func (l *Lock) wait(ctx context.Context, seq int) error {
+// line for the lock. If it isn't and block is false, wait returns ErrLockHeld.
+func (l *Lock) wait(ctx context.Context, seq int, block bool) error {
 	for {
 		children, _, err := l.c.ChildrenContext(ctx, l.path)
 		if err != nil {
@@ -131,17 +164,17 @@ func (l *Lock) wait(ctx context.Context, seq int) error {
 		}
 
 		lowestSeq := seq
-		prevSeq := -1
+		prevSeq := 0
 		prevSeqPath := ""
 		for _, p := range children {
 			s, err := parseSeq(p)
 			if err != nil {
-				return err
+				continue // not a lock node, so not in line
 			}
 			if s < lowestSeq {
 				lowestSeq = s
 			}
-			if s < seq && s > prevSeq {
+			if s < seq && (prevSeqPath == "" || s > prevSeq) {
 				prevSeq = s
 				prevSeqPath = p
 			}
@@ -150,6 +183,10 @@ func (l *Lock) wait(ctx context.Context, seq int) error {
 		if seq == lowestSeq {
 			// Acquired the lock
 			return nil
+		}
+
+		if !block {
+			return ErrLockHeld
 		}
 
 		// Wait on the node next in line for the lock

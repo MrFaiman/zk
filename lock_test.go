@@ -1,6 +1,8 @@
 package zk
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -126,5 +128,94 @@ func TestParseSeq(t *testing.T) {
 	}
 	if seq != 3 {
 		t.Fatalf("Expected 3 instead of %d", seq)
+	}
+}
+
+func TestParseSeqRejectsForeignNodes(t *testing.T) {
+	for _, name := range []string{"", "5", "config", "block-5", "lock-", "lock-x", "a__5", "lock-5-info"} {
+		if seq, err := parseSeq(name); err == nil {
+			t.Errorf("%q parsed as lock node %d", name, seq)
+		}
+	}
+}
+
+func TestIntegration_TryLock(t *testing.T) {
+	ts, err := StartTestCluster(t, 1, nil, logWriter{t: t, p: "[ZKERR] "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Stop()
+	zk, _, err := ts.ConnectAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zk.Close()
+
+	const path = "/try/lock"
+	holder := NewLock(zk, path, WorldACL(PermAll))
+	if err := holder.TryLock(); err != nil {
+		t.Fatalf("TryLock on a free lock: %v", err)
+	}
+	if err := holder.TryLock(); !errors.Is(err, ErrDeadlock) {
+		t.Errorf("TryLock twice: got error %v, want %v", err, ErrDeadlock)
+	}
+
+	other := NewLock(zk, path, WorldACL(PermAll))
+	if err := other.TryLock(); !errors.Is(err, ErrLockHeld) {
+		t.Fatalf("TryLock on a held lock: got error %v, want %v", err, ErrLockHeld)
+	}
+	if children, _, err := zk.Children(path); err != nil || len(children) != 1 {
+		t.Errorf("failed TryLock left its node behind: %v, %v", children, err)
+	}
+	if err := other.Unlock(); !errors.Is(err, ErrNotLocked) {
+		t.Errorf("Unlock after failed TryLock: got error %v, want %v", err, ErrNotLocked)
+	}
+
+	if err := holder.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.TryLock(); err != nil {
+		t.Fatalf("TryLock after release: %v", err)
+	}
+	if err := other.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Children that aren't lock nodes neither fail the lock nor hold it. Those of
+// the python client do.
+func TestIntegration_LockForeignChildren(t *testing.T) {
+	ts, err := StartTestCluster(t, 1, nil, logWriter{t: t, p: "[ZKERR] "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Stop()
+	zk, _, err := ts.ConnectAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zk.Close()
+
+	const python = "/locks/da5719988c244fc793f49ec3aa29b566__lock__0000000000"
+	for _, p := range []string{"/locks", python, "/locks/config", "/locks/0"} {
+		if _, err := zk.Create(p, nil, 0, WorldACL(PermAll)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	l := NewLock(zk, "/locks", WorldACL(PermAll))
+	if err := l.TryLock(); !errors.Is(err, ErrLockHeld) {
+		t.Errorf("held by python client: got error %v, want %v", err, ErrLockHeld)
+	}
+	if err := zk.Delete(python, -1); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := l.LockContext(ctx); err != nil {
+		t.Fatalf("blocked by foreign children: %v", err)
+	}
+	if err := l.Unlock(); err != nil {
+		t.Fatal(err)
 	}
 }
