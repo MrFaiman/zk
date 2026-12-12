@@ -795,6 +795,14 @@ func (c *Conn) sendSetWatches(ctx context.Context, reqs []*setWatchesRequest) {
 	}
 }
 
+// handshakeTimeout returns how long to wait for a server to accept the session.
+// With a very short session timeout a slow server needs some extra time. Apart
+// from that, waiting for longer than recvTimeout means to hang on to a dead
+// connection while the session expires.
+func handshakeTimeout(recvTimeout time.Duration) time.Duration {
+	return min(recvTimeout*10, max(recvTimeout, 5*time.Second))
+}
+
 func (c *Conn) authenticate() error {
 	buf := make([]byte, 256)
 
@@ -817,17 +825,15 @@ func (c *Conn) authenticate() error {
 
 	binary.BigEndian.PutUint32(buf[:4], uint32(n))
 
-	c.conn.SetWriteDeadline(time.Now().Add(c.recvTimeout * 10))
+	c.conn.SetDeadline(time.Now().Add(handshakeTimeout(c.recvTimeout)))
+	defer c.conn.SetDeadline(time.Time{})
 	_, err = c.conn.Write(buf[:n+4])
-	c.conn.SetWriteDeadline(time.Time{})
 	if err != nil {
 		return err
 	}
 
 	// Receive and decode a connect response.
-	c.conn.SetReadDeadline(time.Now().Add(c.recvTimeout * 10))
 	frame, err := c.readFrame(c.conn, buf)
-	c.conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		return err
 	}

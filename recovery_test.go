@@ -2,6 +2,7 @@ package zk
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -233,5 +234,34 @@ func TestFindZookeeper(t *testing.T) {
 	}
 	if path, skip, err := findZookeeper(""); path != "zookeeper/bin" || skip || err != nil {
 		t.Errorf("default location: got %q, %v, %v", path, skip, err)
+	}
+}
+
+// A server that accepts the connection but never answers the handshake must not
+// hold up the client for longer than the session lives.
+func TestHandshakeTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+			if c.n == 1 {
+				io.Copy(io.Discard, c)
+				return
+			}
+			c.serve()
+		}))
+		start := time.Now()
+		getEventually(t, c)
+		if d := time.Since(start); d > 10*time.Second {
+			t.Errorf("first request took %v, with a session timeout of 10s", d)
+		}
+	})
+
+	for recv, want := range map[time.Duration]time.Duration{
+		100 * time.Millisecond: time.Second,
+		time.Second:            5 * time.Second,
+		20 * time.Second:       20 * time.Second,
+	} {
+		if got := handshakeTimeout(recv); got != want {
+			t.Errorf("handshakeTimeout(%v) = %v, want %v", recv, got, want)
+		}
 	}
 }
