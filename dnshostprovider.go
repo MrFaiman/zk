@@ -2,8 +2,10 @@ package zk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"time"
 )
@@ -33,16 +35,23 @@ func (o lookupTimeoutOption) apply(provider *DNSHostProvider) {
 }
 
 // DNSHostProvider is the default HostProvider. It currently matches
-// the Java StaticHostProvider, resolving hosts from DNS once during
-// the call to Init.  It could be easily extended to re-query DNS
-// periodically or if there is trouble connecting.
+// the Java StaticHostProvider, resolving hosts from DNS during the call
+// to Init. Hosts are resolved again whenever all known servers have been
+// tried without success, in case their addresses have changed.
 type DNSHostProvider struct {
-	mu            sync.Mutex // Protects everything, so we can add asynchronous updates later.
-	servers       []string
+	mu            sync.Mutex // Protects everything below.
+	configured    []hostAddrs
+	servers       []string // The addresses of all configured hosts, shuffled.
 	curr          int
 	last          int
 	lookupTimeout time.Duration
 	lookupHost    lookupHostFn // Override of net.LookupHost, for testing.
+}
+
+// hostAddrs is a server from the connection string.
+type hostAddrs struct {
+	host, port string
+	addrs      []string // host:port for each address, as of the last successful lookup
 }
 
 // NewDNSHostProvider creates a new DNSHostProvider with the given options.
@@ -56,15 +65,48 @@ func NewDNSHostProvider(options ...DNSHostProviderOption) *DNSHostProvider {
 
 // Init is called first, with the servers specified in the connection
 // string. It uses DNS to look up addresses for each server, then
-// shuffles them all together.
+// shuffles them all together. Hosts that can't be resolved are left out
+// for now; it's an error if that goes for all of them.
 func (hp *DNSHostProvider) Init(servers []string) error {
 	return hp.initContext(context.Background(), servers)
 }
 
 func (hp *DNSHostProvider) initContext(ctx context.Context, servers []string) error {
+	configured := make([]hostAddrs, len(servers))
+	for i, server := range servers {
+		host, port, err := net.SplitHostPort(server)
+		if err != nil {
+			return err
+		}
+		configured[i] = hostAddrs{host: host, port: port}
+	}
+
+	configured, err := hp.resolve(ctx, configured)
+	found := allAddrs(configured)
+	if len(found) == 0 {
+		if err != nil {
+			return fmt.Errorf("zk: no hosts found for addresses %q: %w", servers, err)
+		}
+		return fmt.Errorf("zk: no hosts found for addresses %q", servers)
+	}
+
+	// Randomize the order of the servers to avoid creating hotspots
+	stringShuffle(found)
+
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
+	hp.configured = configured
+	hp.servers = found
+	hp.curr = -1
+	hp.last = -1
 
+	return nil
+}
+
+// resolve looks up all hosts at the same time, so that a slow one doesn't use up
+// the time of the others. Hosts that can't be resolved keep the addresses they
+// have; the error tells about those.
+func (hp *DNSHostProvider) resolve(ctx context.Context, hosts []hostAddrs) ([]hostAddrs, error) {
 	lookupHost := hp.lookupHost
 	if lookupHost == nil {
 		var resolver net.Resolver
@@ -75,37 +117,64 @@ func (hp *DNSHostProvider) initContext(ctx context.Context, servers []string) er
 	if timeout == 0 {
 		timeout = _defaultLookupTimeout
 	}
-
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	found := []string{}
-	for _, server := range servers {
-		host, port, err := net.SplitHostPort(server)
-		if err != nil {
-			return err
-		}
-		addrs, err := lookupHost(ctx, host)
-		if err != nil {
-			return err
-		}
-		for _, addr := range addrs {
-			found = append(found, net.JoinHostPort(addr, port))
-		}
+	resolved := slices.Clone(hosts)
+	errs := make([]error, len(hosts))
+	var wg sync.WaitGroup
+	for i := range resolved {
+		wg.Go(func() {
+			h := &resolved[i]
+			addrs, err := lookupHost(ctx, h.host)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			if len(addrs) == 0 {
+				return
+			}
+			h.addrs = make([]string, len(addrs))
+			for j, addr := range addrs {
+				h.addrs[j] = net.JoinHostPort(addr, h.port)
+			}
+		})
 	}
+	wg.Wait()
+	return resolved, errors.Join(errs...)
+}
 
-	if len(found) == 0 {
-		return fmt.Errorf("zk: no hosts found for addresses %q", servers)
+// allAddrs returns the addresses of all hosts.
+func allAddrs(hosts []hostAddrs) []string {
+	var addrs []string
+	for _, h := range hosts {
+		addrs = append(addrs, h.addrs...)
 	}
+	return addrs
+}
 
-	// Randomize the order of the servers to avoid creating hotspots
+// refresh resolves all hosts again and starts over with the new addresses, if
+// there are any.
+func (hp *DNSHostProvider) refresh() {
+	hp.mu.Lock()
+	configured := hp.configured
+	hp.mu.Unlock()
+
+	// Don't hold the lock while waiting for DNS. There is nobody to report
+	// errors to; hosts that fail keep their addresses.
+	configured, _ = hp.resolve(context.Background(), configured)
+	found := allAddrs(configured)
+
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	hp.configured = configured
+	if slices.Equal(slices.Sorted(slices.Values(found)), slices.Sorted(slices.Values(hp.servers))) {
+		return // only the order differs, if anything
+	}
 	stringShuffle(found)
-
 	hp.servers = found
-	hp.curr = -1
-	hp.last = -1
-
-	return nil
+	hp.curr = 0
+	hp.last = 0
 }
 
 // Len returns the number of servers available
@@ -117,15 +186,23 @@ func (hp *DNSHostProvider) Len() int {
 
 // Next returns the next server to connect to. retryStart will be true
 // if we've looped through all known servers without Connected() being
-// called.
+// called. In that case the hosts are resolved again first, which takes no
+// longer than the lookup timeout.
 func (hp *DNSHostProvider) Next() (server string, retryStart bool) {
 	hp.mu.Lock()
-	defer hp.mu.Unlock()
 	hp.curr = (hp.curr + 1) % len(hp.servers)
 	retryStart = hp.curr == hp.last
 	if hp.last == -1 {
 		hp.last = 0
 	}
+	hp.mu.Unlock()
+
+	if retryStart {
+		hp.refresh()
+	}
+
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
 	return hp.servers[hp.curr], retryStart
 }
 
