@@ -3,8 +3,9 @@ package zk
 import (
 	"crypto/sha1"
 	"encoding/base64"
-	"fmt"
-	"math/rand"
+	"math/rand/v2"
+	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -24,37 +25,34 @@ func WorldACL(perms int32) []ACL {
 	return []ACL{{perms, "world", "anyone"}}
 }
 
+// DigestACL produces an ACL list containing a single ACL which uses the
+// provided permissions, with the scheme "digest", and the ID derived from
+// user and password.
 func DigestACL(perms int32, user, password string) []ACL {
-	userPass := []byte(fmt.Sprintf("%s:%s", user, password))
-	h := sha1.New()
-	if n, err := h.Write(userPass); err != nil || n != len(userPass) {
-		panic("SHA1 failed")
-	}
-	digest := base64.StdEncoding.EncodeToString(h.Sum(nil))
-	return []ACL{{perms, "digest", fmt.Sprintf("%s:%s", user, digest)}}
+	sum := sha1.Sum([]byte(user + ":" + password))
+	digest := base64.StdEncoding.EncodeToString(sum[:])
+	return []ACL{{perms, "digest", user + ":" + digest}}
 }
 
 // FormatServers takes a slice of addresses, and makes sure they are in a format
 // that resembles <addr>:<port>. If the server has no port provided, the
-// DefaultPort constant is added to the end.
+// DefaultPort constant is added to the end. IPv6 addresses without a port may be
+// given with or without brackets.
 func FormatServers(servers []string) []string {
 	srvs := make([]string, len(servers))
 	for i, addr := range servers {
-		if strings.Contains(addr, ":") {
-			srvs[i] = addr
-		} else {
-			srvs[i] = addr + ":" + strconv.Itoa(DefaultPort)
+		srvs[i] = addr
+		host := strings.TrimSuffix(strings.TrimPrefix(addr, "["), "]")
+		if _, err := netip.ParseAddr(host); err == nil || !strings.Contains(addr, ":") {
+			srvs[i] = net.JoinHostPort(host, strconv.Itoa(DefaultPort))
 		}
 	}
 	return srvs
 }
 
-// stringShuffle performs a Fisher-Yates shuffle on a slice of strings
+// stringShuffle randomizes the order of a slice of strings
 func stringShuffle(s []string) {
-	for i := len(s) - 1; i > 0; i-- {
-		j := rand.Intn(i + 1)
-		s[i], s[j] = s[j], s[i]
-	}
+	rand.Shuffle(len(s), func(i, j int) { s[i], s[j] = s[j], s[i] })
 }
 
 // validatePath will make sure a path is valid before sending the request

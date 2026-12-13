@@ -1,5 +1,7 @@
 # make file to hold the logic of build and test setup
-ZK_VERSION ?= 3.5.6
+ZK_VERSION ?= 3.9.7
+# some tests depend on the version
+export ZK_VERSION
 
 # Apache changed the name of the archive in version 3.5.x and seperated out
 # src and binary packages
@@ -43,7 +45,19 @@ unittest:
 
 .PHONY: test
 test: build zookeeper
-	go test -timeout 500s -v -race -covermode atomic -coverprofile=profile.cov $(PACKAGES)
+	ZOOKEEPER_BIN_PATH=$(CURDIR)/zookeeper/bin go test -timeout 500s -v -race -covermode atomic -coverprofile=profile.cov $(PACKAGES)
+
+# Run all tests in a container that brings its own Go, Java and ZooKeeper.
+.PHONY: e2e
+e2e:
+	./e2e/run.sh $(TESTFLAGS)
+
+# A standalone server on localhost to develop against.
+.PHONY: zk-up zk-down
+zk-up:
+	./e2e/server.sh up
+zk-down:
+	./e2e/server.sh down
 
 .PHONY: clean
 clean:

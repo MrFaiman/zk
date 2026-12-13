@@ -29,7 +29,7 @@ func TestRequestStructForOp(t *testing.T) {
 	}
 }
 
-func encodeDecodeTest(t *testing.T, r interface{}) {
+func encodeDecodeTest(t *testing.T, r any) {
 	buf := make([]byte, 1024)
 	n, err := encodePacket(buf, r)
 	if err != nil {

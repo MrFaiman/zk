@@ -12,23 +12,23 @@ jobs:
     name: integration_test
     strategy:
       matrix:
-        zk-version: [3.5.8, 3.6.1]
+        zk-version: [3.8.8, 3.9.7]
         go-version: ['oldstable', 'stable']
     runs-on: ubuntu-latest
     steps:
       - name: Go ${{ matrix.go-version }} setup
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
             go-version: ${{ matrix.go-version }} 
 
-      - name: Setup Java 14
-        uses: actions/setup-java@v3
+      - name: Setup Java 17
+        uses: actions/setup-java@v6
         with:
           distribution: 'zulu'
-          java-version: 14
+          java-version: 17
 
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
       - name: Test code
         run: make test ZK_VERSION=${{ matrix.zk-version }}
@@ -36,7 +36,7 @@ jobs:
       - name: Upload code coverage
         # only upload one result from the matrix. 
         if: ${{ strategy.job-index == 0 }}
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }} # required
-          file: ./profile.cov
+          files: ./profile.cov

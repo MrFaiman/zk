@@ -2,12 +2,13 @@ package assert
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 )
 
 type call struct {
 	name string
-	args []interface{}
+	args []any
 }
 
 // fakeT is a fake implementation of TestingT.
@@ -17,10 +18,10 @@ type fakeT struct {
 	calls []call
 }
 
-func (f *fakeT) Errorf(format string, args ...interface{}) {
+func (f *fakeT) Errorf(format string, args ...any) {
 	f.calls = append(f.calls, call{
 		name: "Errorf",
-		args: append([]interface{}{format}, args...),
+		args: []any{fmt.Sprintf(format, args...)},
 	})
 }
 
@@ -31,9 +32,9 @@ func (f *fakeT) Helper() {
 func TestEqual(t *testing.T) {
 	tests := []struct {
 		name           string
-		giveWant       interface{}
-		giveGot        interface{}
-		giveMsgAndArgs []interface{}
+		giveWant       any
+		giveGot        any
+		giveMsgAndArgs []any
 		want           []call
 	}{
 		{
@@ -48,46 +49,46 @@ func TestEqual(t *testing.T) {
 			giveGot:  2,
 			want: []call{
 				{name: "Helper"},
-				{name: "Errorf", args: []interface{}{"not equal: want: 1, got: 2"}},
+				{name: "Errorf", args: []any{"not equal: want: 1, got: 2"}},
 			},
 		},
 		{
 			name:     "not equal deep",
-			giveWant: map[string]interface{}{"foo": struct{ bar string }{"baz"}},
-			giveGot:  map[string]interface{}{"foo": struct{ bar string }{"foobar"}},
+			giveWant: map[string]any{"foo": struct{ bar string }{"baz"}},
+			giveGot:  map[string]any{"foo": struct{ bar string }{"foobar"}},
 			want: []call{
 				{name: "Helper"},
-				{name: "Errorf", args: []interface{}{"not equal: want: map[foo:{bar:baz}], got: map[foo:{bar:foobar}]"}},
+				{name: "Errorf", args: []any{"not equal: want: map[foo:{bar:baz}], got: map[foo:{bar:foobar}]"}},
 			},
 		},
 		{
 			name:           "with message",
 			giveWant:       1,
 			giveGot:        2,
-			giveMsgAndArgs: []interface{}{"user message"},
+			giveMsgAndArgs: []any{"user message"},
 			want: []call{
 				{name: "Helper"},
-				{name: "Errorf", args: []interface{}{"not equal: want: 1, got: 2: user message"}},
+				{name: "Errorf", args: []any{"not equal: want: 1, got: 2: user message"}},
 			},
 		},
 		{
 			name:           "with message and args",
 			giveWant:       1,
 			giveGot:        2,
-			giveMsgAndArgs: []interface{}{"user message: %d %s", 1, "arg2"},
+			giveMsgAndArgs: []any{"user message: %d %s", 1, "arg2"},
 			want: []call{
 				{name: "Helper"},
-				{name: "Errorf", args: []interface{}{"not equal: want: 1, got: 2: user message: 1 arg2"}},
+				{name: "Errorf", args: []any{"not equal: want: 1, got: 2: user message: 1 arg2"}},
 			},
 		},
 		{
 			name:           "only args",
 			giveWant:       1,
 			giveGot:        2,
-			giveMsgAndArgs: []interface{}{1, "arg2"},
+			giveMsgAndArgs: []any{1, "arg2"},
 			want: []call{
 				{name: "Helper"},
-				{name: "Errorf", args: []interface{}{"not equal: want: 1, got: 2: [1 arg2]"}},
+				{name: "Errorf", args: []any{"not equal: want: 1, got: 2: [1 arg2]"}},
 			},
 		},
 	}
@@ -106,7 +107,7 @@ func TestNoError(t *testing.T) {
 	tests := []struct {
 		name           string
 		giveErr        error
-		giveMsgAndArgs []interface{}
+		giveMsgAndArgs []any
 		want           []call
 	}{
 		{
@@ -119,34 +120,34 @@ func TestNoError(t *testing.T) {
 			giveErr: errors.New("foo"),
 			want: []call{
 				{name: "Helper"},
-				{name: "Errorf", args: []interface{}{"unexpected error: foo"}},
+				{name: "Errorf", args: []any{"unexpected error: foo"}},
 			},
 		},
 		{
 			name:           "with message",
 			giveErr:        errors.New("foo"),
-			giveMsgAndArgs: []interface{}{"user message"},
+			giveMsgAndArgs: []any{"user message"},
 			want: []call{
 				{name: "Helper"},
-				{name: "Errorf", args: []interface{}{"unexpected error: foo: user message"}},
+				{name: "Errorf", args: []any{"unexpected error: foo: user message"}},
 			},
 		},
 		{
 			name:           "with message and args",
 			giveErr:        errors.New("foo"),
-			giveMsgAndArgs: []interface{}{"user message: %d %s", 1, "arg2"},
+			giveMsgAndArgs: []any{"user message: %d %s", 1, "arg2"},
 			want: []call{
 				{name: "Helper"},
-				{name: "Errorf", args: []interface{}{"unexpected error: foo: user message: 1 arg2"}},
+				{name: "Errorf", args: []any{"unexpected error: foo: user message: 1 arg2"}},
 			},
 		},
 		{
 			name:           "only args",
 			giveErr:        errors.New("foo"),
-			giveMsgAndArgs: []interface{}{1, "arg2"},
+			giveMsgAndArgs: []any{1, "arg2"},
 			want: []call{
 				{name: "Helper"},
-				{name: "Errorf", args: []interface{}{"unexpected error: foo: [1 arg2]"}},
+				{name: "Errorf", args: []any{"unexpected error: foo: [1 arg2]"}},
 			},
 		},
 	}

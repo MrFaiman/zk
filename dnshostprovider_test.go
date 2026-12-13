@@ -2,9 +2,11 @@ package zk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -250,4 +252,105 @@ func TestNewDNSHostProvider(t *testing.T) {
 	if provider.lookupTimeout != want {
 		t.Fatalf("expected lookup timeout to be %v, got %v", want, provider.lookupTimeout)
 	}
+}
+
+// A host that can't be resolved doesn't stop the others from being used.
+func TestDNSHostProviderPartialFailure(t *testing.T) {
+	errLookup := errors.New("no such host")
+	lookup := withLookupHost(func(_ context.Context, host string) ([]string, error) {
+		if host == "bad" {
+			return nil, errLookup
+		}
+		return []string{"192.0.2.1"}, nil
+	})
+
+	hp := NewDNSHostProvider(lookup)
+	if err := hp.Init([]string{"bad:1", "good:2"}); err != nil {
+		t.Fatal(err)
+	}
+	if server, _ := hp.Next(); server != "192.0.2.1:2" || hp.Len() != 1 {
+		t.Errorf("got server %q of %d", server, hp.Len())
+	}
+
+	if err := NewDNSHostProvider(lookup).Init([]string{"bad:1", "bad:2"}); !errors.Is(err, errLookup) {
+		t.Errorf("nothing resolves: got error %v, want %v", err, errLookup)
+	}
+}
+
+// Hosts are resolved again once all servers were tried in vain.
+func TestDNSHostProviderRefresh(t *testing.T) {
+	addrs := map[string][]string{"a": {"192.0.2.1"}}
+	hp := NewDNSHostProvider(withLookupHost(func(_ context.Context, host string) ([]string, error) {
+		if addrs[host] == nil {
+			return nil, errors.New("no such host")
+		}
+		return addrs[host], nil
+	}))
+	// Lookups run concurrently, but only during Init and Next.
+	expect := func(want string, wantRetry bool) {
+		t.Helper()
+		if server, retry := hp.Next(); server != want || retry != wantRetry {
+			t.Errorf("got %q, %v, want %q, %v", server, retry, want, wantRetry)
+		}
+	}
+
+	if err := hp.Init([]string{"a:1", "b:1"}); err != nil {
+		t.Fatal(err)
+	}
+	expect("192.0.2.1:1", false)
+
+	addrs = map[string][]string{"a": {"192.0.2.9"}} // moved
+	expect("192.0.2.9:1", true)
+	addrs = nil // DNS is down: keep what we have
+	expect("192.0.2.9:1", true)
+
+	addrs = map[string][]string{"b": {"192.0.2.2"}} // the other host shows up
+	hp.Next()
+	if hp.Len() != 2 {
+		t.Errorf("got %d servers, want the last known address of a and the new one of b", hp.Len())
+	}
+	hp.Connected()
+	addrs = map[string][]string{"a": {"192.0.2.10"}, "b": {"192.0.2.10"}}
+	if _, retry := hp.Next(); retry {
+		t.Error("retryStart with an untried server left")
+	}
+	expect("192.0.2.10:1", true)
+}
+
+// A lookup that hangs neither blocks Len, nor Next for longer than the timeout.
+func TestDNSHostProviderSlowLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slow := false
+		hp := NewDNSHostProvider(WithLookupTimeout(2*time.Second), withLookupHost(func(ctx context.Context, host string) ([]string, error) {
+			if slow || host == "slow" {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return []string{"192.0.2.1"}, nil
+		}))
+		// The slow host uses up the timeout, but not that of the other one.
+		if err := hp.Init([]string{"slow:1", "fast:1"}); err != nil {
+			t.Fatal(err)
+		}
+
+		slow = true
+		hp.Next()
+		start := time.Now()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if server, retry := hp.Next(); server != "192.0.2.1:1" || !retry {
+				t.Errorf("got %q, %v", server, retry)
+			}
+		}()
+		synctest.Wait()
+		hp.Len()
+		if d := time.Since(start); d != 0 {
+			t.Errorf("Len blocked for %v", d)
+		}
+		<-done
+		if d := time.Since(start); d != 2*time.Second {
+			t.Errorf("Next took %v, want 2s", d)
+		}
+	})
 }

@@ -1,0 +1,16 @@
+version: "2"
+linters:
+  exclusions:
+    rules:
+      # Best effort calls whose failure shows up in the read or write that follows,
+      # or doesn't matter anymore.
+      - linters: [errcheck]
+        text: "Error return value of `.*\\.(Close|SetDeadline|SetReadDeadline|SetWriteDeadline)` is not checked"
+      - linters: [errcheck]
+        path: _test\.go
+      # Part of the protocol, even if the client doesn't use it.
+      - linters: [unused]
+        path: ^structs\.go$
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

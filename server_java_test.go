@@ -35,17 +35,30 @@ type server struct {
 	cancelFunc context.CancelFunc
 }
 
-func NewIntegrationTestServer(t *testing.T, configPath string, stdout, stderr io.Writer) (*server, error) {
-	// allow external systems to configure this zk server bin path.
-	zkPath := os.Getenv("ZOOKEEPER_BIN_PATH")
-	if zkPath == "" {
-		// default to a static reletive path that can be setup with a build system
-		zkPath = "zookeeper/bin"
+// findZookeeper returns the directory of the zookeeper scripts. It is an error if
+// the configured directory doesn't exist; tests may only be skipped if none was
+// configured, and there is nothing at the default location either.
+func findZookeeper(configured string) (path string, skip bool, err error) {
+	path = configured
+	if path == "" {
+		// default to a static relative path that can be setup with a build system
+		path = "zookeeper/bin"
 	}
-	if _, err := os.Stat(zkPath); err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("zk: could not find testing zookeeper bin path at %q: %v ", zkPath, err)
-		}
+	if _, err := os.Stat(path); err != nil {
+		return "", configured == "", fmt.Errorf("zk: could not find testing zookeeper bin path: %w", err)
+	}
+	return path, false, nil
+}
+
+func NewIntegrationTestServer(t *testing.T, configPath string, stdout, stderr io.Writer) (*server, error) {
+	t.Helper()
+	// allow external systems to configure this zk server bin path.
+	zkPath, skip, err := findZookeeper(os.Getenv("ZOOKEEPER_BIN_PATH"))
+	if skip {
+		t.Skipf("set ZOOKEEPER_BIN_PATH, or use e2e/run.sh, to run integration tests: %v", err)
+	}
+	if err != nil {
+		return nil, err
 	}
 	// password is 'test'
 	superString := `SERVER_JVMFLAGS=-Dzookeeper.DigestAuthenticationProvider.superDigest=super:D/InIHSb7yEEbrWz8b9l71RjZJU=`

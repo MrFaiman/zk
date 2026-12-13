@@ -61,7 +61,7 @@ func StartTestCluster(t *testing.T, size int, stdout, stderr io.Writer) (*TestCl
 		}
 	}()
 
-	for serverN := 0; serverN < size; serverN++ {
+	for serverN := range size {
 		srvPath := filepath.Join(tmpPath, fmt.Sprintf("srv%d", serverN+1))
 		requireNoErrorf(t, os.Mkdir(srvPath, 0700), "failed to make server path")
 
@@ -71,7 +71,7 @@ func StartTestCluster(t *testing.T, size int, stdout, stderr io.Writer) (*TestCl
 			DataDir:    srvPath,
 		}
 
-		for i := 0; i < size; i++ {
+		for i := range size {
 			serverNConfig := ServerConfigServer{
 				ID:                 i + 1,
 				Host:               "127.0.0.1",
@@ -133,7 +133,7 @@ func (tc *TestCluster) ConnectAllTimeout(sessionTimeout time.Duration) (*Conn, <
 	return tc.ConnectWithOptions(sessionTimeout)
 }
 
-func (tc *TestCluster) ConnectWithOptions(sessionTimeout time.Duration, options ...connOption) (*Conn, <-chan Event, error) {
+func (tc *TestCluster) ConnectWithOptions(sessionTimeout time.Duration, options ...ConnOption) (*Conn, <-chan Event, error) {
 	hosts := make([]string, len(tc.Servers))
 	for i, srv := range tc.Servers {
 		hosts[i] = fmt.Sprintf("127.0.0.1:%d", srv.Port)
@@ -158,7 +158,7 @@ func (tc *TestCluster) waitForStart(maxRetry int, interval time.Duration) error 
 		serverAddrs[i] = fmt.Sprintf("127.0.0.1:%d", s.Port)
 	}
 
-	for i := 0; i < maxRetry; i++ {
+	for range maxRetry {
 		_, ok := FLWSrvr(serverAddrs, time.Second)
 		if ok {
 			return nil
@@ -230,14 +230,9 @@ func (tc *TestCluster) StartAllServers() error {
 }
 
 func (tc *TestCluster) StopAllServers() error {
-	var err error
 	for _, s := range tc.Servers {
-		if err := s.Srv.Stop(); err != nil {
-			err = fmt.Errorf("failed to stop server listening on port `%d` : %v", s.Port, err)
-		}
-	}
-	if err != nil {
-		return err
+		// Stop kills the server, so it always reports an unsuccessful exit.
+		s.Srv.Stop()
 	}
 
 	if err := tc.waitForStop(5, time.Second); err != nil {
@@ -247,7 +242,7 @@ func (tc *TestCluster) StopAllServers() error {
 	return nil
 }
 
-func requireNoErrorf(t *testing.T, err error, msgAndArgs ...interface{}) {
+func requireNoErrorf(t *testing.T, err error, msgAndArgs ...any) {
 	t.Helper()
 
 	if err != nil {
