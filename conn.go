@@ -766,6 +766,34 @@ func (c *Conn) invalidateWatches(err error) {
 	c.watchers = make(map[watchPathType][]chan Event)
 	c.watchersLock.Unlock()
 
+	c.notifyNotWatching(invalidated, err)
+}
+
+// invalidateWatchesIn is like invalidateWatches for the watches in req only.
+func (c *Conn) invalidateWatchesIn(req *setWatchesRequest, err error) {
+	invalidated := make(map[watchPathType][]chan Event)
+	c.watchersLock.Lock()
+	for wType, paths := range map[watchType][]string{
+		watchTypeData:  req.DataWatches,
+		watchTypeExist: req.ExistWatches,
+		watchTypeChild: req.ChildWatches,
+	} {
+		for _, path := range paths {
+			wpt := watchPathType{path, wType}
+			if watchers, ok := c.watchers[wpt]; ok {
+				invalidated[wpt] = watchers
+				delete(c.watchers, wpt)
+			}
+		}
+	}
+	c.watchersLock.Unlock()
+
+	c.notifyNotWatching(invalidated, err)
+}
+
+// notifyNotWatching tells the owners of watches, which are not in c.watchers
+// anymore, that there won't be another event.
+func (c *Conn) notifyNotWatching(invalidated map[watchPathType][]chan Event, err error) {
 	for pathType, watchers := range invalidated {
 		ev := Event{Type: EventNotWatching, State: StateDisconnected, Path: pathType.path, Err: err}
 		c.sendEvent(ev) // also publish globally
@@ -775,6 +803,10 @@ func (c *Conn) invalidateWatches(err error) {
 		}
 	}
 }
+
+// setWatchesOverhead is the size of a packet with a setWatchesRequest without any
+// paths: the header, the zxid and the lengths of three lists.
+const setWatchesOverhead = 8 + 8 + 3*4
 
 // setWatchesRequests returns the requests that restore all current watches.
 func (c *Conn) setWatchesRequests() []*setWatchesRequest {
@@ -791,7 +823,7 @@ func (c *Conn) setWatchesRequests() []*setWatchesRequest {
 	// conservative in that we limit requests to 128kb (since server limit is
 	// is actually configurable and could conceivably be configured smaller
 	// than default of 1mb).
-	limit := 128 * 1024
+	limit := min(128*1024, len(c.buf)-4) // the length of the packet comes on top
 	if c.setWatchLimit > 0 {
 		limit = c.setWatchLimit
 	}
@@ -811,7 +843,7 @@ func (c *Conn) setWatchesRequests() []*setWatchesRequest {
 				// add to set of requests that we'll send
 				reqs = append(reqs, req)
 			}
-			sizeSoFar = 28 // fixed overhead of a set-watches packet
+			sizeSoFar = setWatchesOverhead // fixed overhead of a set-watches packet
 			req = &setWatchesRequest{
 				RelativeZxid: lastZxid,
 				DataWatches:  make([]string, 0),
@@ -840,16 +872,33 @@ func (c *Conn) setWatchesRequests() []*setWatchesRequest {
 	return reqs
 }
 
+// isConnectionLoss reports whether a request failed with err because there is no
+// connection, rather than because of the request itself.
+func isConnectionLoss(err error) bool {
+	for _, target := range []error{ErrConnectionClosed, ErrSessionExpired, ErrNoServer, ErrClosing} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Conn) sendSetWatches(ctx context.Context, reqs []*setWatchesRequest) {
 	// TODO: Pipeline these so queue all of them up before waiting on any
 	// response. That will require some investigation to make sure there
 	// aren't failure modes where a blocking write to the channel of requests
 	// could hang indefinitely and cause this goroutine to leak...
 	for _, req := range reqs {
-		if _, err := c.request(ctx, opSetWatches, req, &setWatchesResponse{}, nil); err != nil {
-			c.logf("Failed to set previous watches: %v", err)
-			return
+		_, err := c.request(ctx, opSetWatches, req, &setWatchesResponse{}, nil)
+		if err == nil {
+			continue
 		}
+		c.logf("Failed to set previous watches: %v", err)
+		if ctx.Err() != nil || isConnectionLoss(err) {
+			return // they are restored on the next connection
+		}
+		// Trying again won't help, so don't let the owners wait forever.
+		c.invalidateWatchesIn(req, err)
 	}
 }
 
