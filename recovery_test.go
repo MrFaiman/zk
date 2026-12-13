@@ -3,9 +3,11 @@ package zk
 import (
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -262,6 +264,57 @@ func TestHandshakeTimeout(t *testing.T) {
 	} {
 		if got := handshakeTimeout(recv); got != want {
 			t.Errorf("handshakeTimeout(%v) = %v, want %v", recv, got, want)
+		}
+	}
+}
+
+// resetConn reports a reset connection where the server only closed it.
+type resetConn struct{ net.Conn }
+
+func (c resetConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if errors.Is(err, io.EOF) {
+		err = &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+	}
+	return n, err
+}
+
+// It must not matter how exactly the server's refusal reaches the client.
+func TestRecoverFromLostDataAfterReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := &refusingEnsemble{}
+		dial := fakeDialer(server.handle)
+		c, _ := connectFake(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
+			conn, err := dial(network, addr, timeout)
+			return resetConn{conn}, err
+		})
+		getEventually(t, c)
+		_, _, watch, err := c.GetW("/x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(12 * time.Second) // more than the session timeout
+		getEventually(t, c)
+		if ev := <-watch; !errors.Is(ev.Err, ErrSessionExpired) {
+			t.Errorf("got watch event %+v, want %v", ev, ErrSessionExpired)
+		}
+	})
+}
+
+func TestIsHangup(t *testing.T) {
+	for _, tt := range []struct {
+		err  error
+		want bool
+	}{
+		{io.EOF, true},
+		{io.ErrUnexpectedEOF, true},
+		{&net.OpError{Err: syscall.ECONNRESET}, true},
+		{&net.OpError{Err: os.ErrDeadlineExceeded}, false},
+		{ErrSessionExpired, false},
+		{ErrShortBuffer, false},
+	} {
+		if got := isHangup(tt.err); got != tt.want {
+			t.Errorf("isHangup(%v) = %v, want %v", tt.err, got, tt.want)
 		}
 	}
 }

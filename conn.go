@@ -636,7 +636,18 @@ func (c *Conn) runConnection(ctx context.Context) error {
 // briefly see older data than before.
 func (c *Conn) refusedZxid(err error) bool {
 	timeout := time.Duration(c.sessionTimeoutMs.Load()) * time.Millisecond
-	return errors.Is(err, io.EOF) && c.lastZxid.Load() != 0 && time.Since(c.lastConnected) > timeout
+	return isHangup(err) && c.lastZxid.Load() != 0 && time.Since(c.lastConnected) > timeout
+}
+
+// isHangup reports whether err means that the other side ended the connection,
+// in whatever way. Servers close it properly, but a proxy in between may well
+// reset it.
+func isHangup(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	opErr, ok := errors.AsType[*net.OpError](err)
+	return ok && !opErr.Timeout()
 }
 
 func (c *Conn) flushUnsentRequests(err error) {
