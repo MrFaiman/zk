@@ -124,6 +124,13 @@ func TestCreateProtectedRecovery(t *testing.T) {
 						created = req.Path + "0000000007"
 						return
 					}
+					if hdr.Opcode != opSync {
+						t.Errorf("listed the nodes without a sync: opcode %d", hdr.Opcode)
+					}
+					c.reply(hdr.Xid, errOk, &syncResponse{Path: max(dir, "/")})
+					if hdr, body, err = c.readRequest(); err != nil {
+						return
+					}
 					var req getChildren2Request
 					if _, err := decodePacket(body, &req); err != nil {
 						t.Errorf("decoding getChildren2: %v", err)

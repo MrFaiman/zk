@@ -1240,7 +1240,7 @@ func (c *Conn) CreateProtectedEphemeralSequentialContext(ctx context.Context, pa
 		case errors.Is(err, ErrSessionExpired):
 			// No need to search for the node since it can't exist. Just try again.
 		case errors.Is(err, ErrConnectionClosed):
-			children, _, err := c.ChildrenContext(ctx, parent)
+			children, err := c.syncedChildren(ctx, parent)
 			if err != nil {
 				c.removeAbandoned(parent, protectedName)
 				return "", err
@@ -1260,12 +1260,22 @@ func (c *Conn) CreateProtectedEphemeralSequentialContext(ctx context.Context, pa
 	return "", err
 }
 
+// syncedChildren lists the children of path, including those created on an earlier
+// connection. Without the sync, a server that lags behind may not know them yet.
+func (c *Conn) syncedChildren(ctx context.Context, path string) ([]string, error) {
+	if _, err := c.SyncContext(ctx, path); err != nil {
+		return nil, err
+	}
+	children, _, err := c.ChildrenContext(ctx, path)
+	return children, err
+}
+
 // removeAbandoned deletes, in the background, the ephemeral children of parent
 // whose names start with prefix. It is for nodes whose creator gave up on them,
 // which would otherwise stay around for as long as the session does.
 func (c *Conn) removeAbandoned(parent, prefix string) {
 	remove := func(ctx context.Context) error {
-		children, _, err := c.ChildrenContext(ctx, parent)
+		children, err := c.syncedChildren(ctx, parent)
 		if err != nil {
 			return err
 		}
