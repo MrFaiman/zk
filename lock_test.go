@@ -237,7 +237,7 @@ func TestIntegration_UnlockAfterNodeIsGone(t *testing.T) {
 	if err := l.Lock(); err != nil {
 		t.Fatal(err)
 	}
-	if err := zk.Delete(l.lockPath, -1); err != nil {
+	if err := zk.Delete(l.node.path, -1); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.Unlock(); !errors.Is(err, ErrNoNode) {
@@ -270,7 +270,7 @@ func TestUnlockRetry(t *testing.T) {
 		c.answer()
 	}))
 	l := NewLock(c, "/lock", nil)
-	l.lockPath = "/lock/lock-0000000001"
+	l.node = &protectedNode{c: c, path: "/lock/lock-0000000001"}
 	if err := l.Unlock(); !errors.Is(err, ErrNoAuth) {
 		t.Fatalf("Unlock returned %v, want %v", err, ErrNoAuth)
 	}

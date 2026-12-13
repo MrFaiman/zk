@@ -44,3 +44,15 @@ _Avoid_: Remove, unwatch
 To register a **Watch** again on a new connection, so that changes since the
 **Last zxid** aren't missed.
 _Avoid_: Reset, re-register
+
+## Nodes
+
+**Protected node**:
+An ephemeral node whose name lets its creator recognize it if the server's reply to
+its creation was lost.
+_Avoid_: Lock node, GUID node
+
+**Abandon**:
+To give up on a **Protected node** that may or may not exist, and have it removed in
+the background.
+_Avoid_: Delete, forget
