@@ -1,7 +1,10 @@
 package zk
 
 import (
+	"fmt"
+	"io"
 	"net"
+	"slices"
 	"testing"
 	"time"
 )
@@ -351,5 +354,75 @@ func connHandler(conn net.Conn, thing string) {
 		}
 	default:
 		conn.Write([]byte("This ZooKeeper instance is not currently serving requests."))
+	}
+}
+
+// Connections without a session used to be reported as a failure.
+func TestFLWConsWithoutSession(t *testing.T) {
+	const session = `,sid=0x94c2989e04716b5,lop=PING,est=1427238717217,to=20001,lcxid=0x55120915,` +
+		`lzxid=0xffffffffffffffff,lresp=1427259255908,llat=0,minlat=0,avglat=1,maxlat=17)`
+	tests := []struct {
+		name, out string
+		addrs     []string
+		ok        bool
+	}{
+		{"own connection", " /10.0.2.100:47142[0](queued=0,recved=1,sent=0)\n /10.0.2.100:47143[1](queued=0,recved=2,sent=3" + session + "\n\n",
+			[]string{"10.0.2.100:47142", "10.0.2.100:47143"}, true},
+		{"IPv6", " /[0:0:0:0:0:0:0:1]:47142[0](queued=0,recved=1,sent=0)\n", []string{"[0:0:0:0:0:0:0:1]:47142"}, true},
+		{"garbage", "what\n /10.0.2.100:47142[0](queued=0,recved=1,sent=0)\n", []string{"10.0.2.100:47142"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			go func() {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				io.ReadFull(conn, make([]byte, 4))
+				io.WriteString(conn, tt.out)
+			}()
+
+			res, ok := FLWCons([]string{l.Addr().String()}, 10*time.Second)
+			if ok != tt.ok || (res[0].Error == nil) != tt.ok {
+				t.Errorf("got %v with error %v, want %v", ok, res[0].Error, tt.ok)
+			}
+			var addrs []string
+			for _, c := range res[0].Clients {
+				addrs = append(addrs, c.Addr)
+			}
+			if !slices.Equal(addrs, tt.addrs) {
+				t.Errorf("got clients %q, want %q", addrs, tt.addrs)
+			}
+		})
+	}
+}
+
+func TestIntegration_FLWCons(t *testing.T) {
+	ts, err := StartTestCluster(t, 1, nil, logWriter{t: t, p: "[ZKERR] "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Stop()
+	zk, _, err := ts.ConnectAll()
+	if err != nil {
+		t.Fatalf("Connect returned error: %+v", err)
+	}
+	defer zk.Close()
+	if _, _, err := zk.Get("/"); err != nil {
+		t.Fatal(err)
+	}
+
+	res, ok := FLWCons([]string{fmt.Sprintf("127.0.0.1:%d", ts.Servers[0].Port)}, 10*time.Second)
+	if !ok || res[0].Error != nil {
+		t.Fatalf("got %v with error %v", ok, res[0].Error)
+	}
+	if !slices.ContainsFunc(res[0].Clients, func(c *ServerClient) bool { return c.SessionID == zk.SessionID() }) {
+		t.Errorf("session %#x is not among the clients", zk.SessionID())
 	}
 }
