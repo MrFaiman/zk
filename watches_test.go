@@ -79,8 +79,8 @@ func TestWatchesForget(t *testing.T) {
 		}
 
 		w.forget("/x", w.add("/x", wType))
-		if reqs := w.restore(0, 1024); len(reqs) != 0 {
-			t.Errorf("forgotten watch would be restored: %+v", reqs[0])
+		if batches := w.restore(0, 1024); len(batches) != 0 {
+			t.Errorf("forgotten watch would be restored: %+v", batches[0].req)
 		}
 	}
 }
@@ -88,8 +88,8 @@ func TestWatchesForget(t *testing.T) {
 func TestWatchesRestore(t *testing.T) {
 	const limit = 1024
 	w := newWatches(func(Event) {})
-	if reqs := w.restore(7, limit); len(reqs) != 0 {
-		t.Errorf("%d requests to restore no watches", len(reqs))
+	if batches := w.restore(7, limit); len(batches) != 0 {
+		t.Errorf("%d requests to restore no watches", len(batches))
 	}
 
 	want := map[watchPathType]bool{}
@@ -101,9 +101,10 @@ func TestWatchesRestore(t *testing.T) {
 	}
 
 	got := map[watchPathType]bool{}
-	reqs := w.restore(7, limit)
+	batches := w.restore(7, limit)
 	buf := make([]byte, bufferSize)
-	for _, req := range reqs {
+	for _, batch := range batches {
+		req := batch.req
 		if req.RelativeZxid != 7 {
 			t.Errorf("request is relative to %d, want 7", req.RelativeZxid)
 		}
@@ -133,8 +134,8 @@ func TestWatchesRestore(t *testing.T) {
 	if len(got) != len(want) {
 		t.Errorf("%d of %d watches restored", len(got), len(want))
 	}
-	if len(reqs) < 12 || len(reqs) > 25 {
-		t.Errorf("got %d requests, which is too few or wasteful", len(reqs))
+	if len(batches) < 12 || len(batches) > 25 {
+		t.Errorf("got %d requests, which is too few or wasteful", len(batches))
 	}
 }
 
@@ -143,9 +144,9 @@ func TestWatchesEnd(t *testing.T) {
 	var published []Event
 	w := newWatches(func(ev Event) { published = append(published, ev) })
 	a, a2 := w.add("/a", watchTypeData), w.add("/a", watchTypeData)
-	reqs := w.restore(0, 1024)
+	batches := w.restore(0, 1024)
 	b := w.add("/b", watchTypeData)
-	w.end(reqs[0], cause)
+	w.end(batches[0], cause)
 
 	want := Event{Type: EventNotWatching, State: StateDisconnected, Path: "/a", Err: cause}
 	for _, ch := range []<-chan Event{a, a2} {
@@ -165,8 +166,8 @@ func TestWatchesEnd(t *testing.T) {
 	if ev, waiting := pending(b); waiting || ev != want {
 		t.Errorf("got %+v, want %+v", ev, want)
 	}
-	if reqs := w.restore(0, 1024); len(reqs) != 0 {
-		t.Errorf("ended watches would be restored: %+v", reqs[0])
+	if batches := w.restore(0, 1024); len(batches) != 0 {
+		t.Errorf("ended watches would be restored: %+v", batches[0].req)
 	}
 }
 
@@ -187,5 +188,33 @@ func TestWatchesPublishUnlocked(t *testing.T) {
 	}
 	if ev, waiting := pending(added); !waiting {
 		t.Errorf("new watch was ended as well: %+v", ev)
+	}
+}
+
+// While old watches are being restored, new ones can be set on the same path. The
+// server has accepted those, so they must survive if restoring the old ones fails.
+func TestWatchesEndSparesNewer(t *testing.T) {
+	published := 0
+	w := newWatches(func(Event) { published++ })
+	old := w.add("/a", watchTypeData)
+	batches := w.restore(0, 1024)
+	newer := w.add("/a", watchTypeData)
+
+	w.end(batches[0], ErrNoAuth)
+	if ev, waiting := pending(old); waiting || ev.Err != ErrNoAuth {
+		t.Errorf("old watch got %+v, want %v", ev, ErrNoAuth)
+	}
+	if ev, waiting := pending(newer); !waiting {
+		t.Fatalf("newer watch got %+v", ev)
+	}
+
+	w.end(batches[0], ErrNoAuth) // nothing left to end
+	if published != 1 {
+		t.Errorf("published %d events, want 1", published)
+	}
+
+	w.deliver(Event{Type: EventNodeDataChanged, Path: "/a"})
+	if ev, waiting := pending(newer); waiting || ev.Type != EventNodeDataChanged {
+		t.Errorf("newer watch got %+v", ev)
 	}
 }

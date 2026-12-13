@@ -95,29 +95,40 @@ func (w *watches) keep(wpt watchPathType, chans []chan Event) {
 // paths: the header, the zxid and the lengths of three lists.
 const setWatchesOverhead = 8 + 8 + 3*4
 
+// watchBatch is a part of the watches to restore that fits into one packet.
+type watchBatch struct {
+	req     *setWatchesRequest
+	watches map[watchPathType][]chan Event
+}
+
 // restore returns the requests that register all watches on a new connection, such
 // that the server also reports what has changed since zxid. Packets don't exceed
 // limit bytes, except for a single path that is too long by itself.
-func (w *watches) restore(zxid int64, limit int) []*setWatchesRequest {
+func (w *watches) restore(zxid int64, limit int) []*watchBatch {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	var reqs []*setWatchesRequest
-	var req *setWatchesRequest
+	var batches []*watchBatch
+	var batch *watchBatch
 	var size int
-	for wpt := range w.active {
+	for wpt, chans := range w.active {
 		n := 4 + len(wpt.path)
-		if req == nil || size+n > limit {
+		if batch == nil || size+n > limit {
 			size = setWatchesOverhead
-			req = &setWatchesRequest{
-				RelativeZxid: zxid,
-				DataWatches:  make([]string, 0),
-				ExistWatches: make([]string, 0),
-				ChildWatches: make([]string, 0),
+			batch = &watchBatch{
+				req: &setWatchesRequest{
+					RelativeZxid: zxid,
+					DataWatches:  make([]string, 0),
+					ExistWatches: make([]string, 0),
+					ChildWatches: make([]string, 0),
+				},
+				watches: make(map[watchPathType][]chan Event),
 			}
-			reqs = append(reqs, req)
+			batches = append(batches, batch)
 		}
 		size += n
+		batch.watches[wpt] = slices.Clone(chans) // forget modifies it in place
+		req := batch.req
 		switch wpt.wType {
 		case watchTypeData:
 			req.DataWatches = append(req.DataWatches, wpt.path)
@@ -127,25 +138,24 @@ func (w *watches) restore(zxid int64, limit int) []*setWatchesRequest {
 			req.ChildWatches = append(req.ChildWatches, wpt.path)
 		}
 	}
-	return reqs
+	return batches
 }
 
-// end finishes the watches in req, which can't be restored because of err.
-func (w *watches) end(req *setWatchesRequest, err error) {
+// end finishes the watches in batch, which can't be restored because of err. Newer
+// watches on the same paths are left alone, since the server has accepted them.
+func (w *watches) end(batch *watchBatch, err error) {
 	ended := make(map[watchPathType][]chan Event)
 	w.mu.Lock()
-	for wType, paths := range map[watchType][]string{
-		watchTypeData:  req.DataWatches,
-		watchTypeExist: req.ExistWatches,
-		watchTypeChild: req.ChildWatches,
-	} {
-		for _, path := range paths {
-			wpt := watchPathType{path, wType}
-			if chans, ok := w.active[wpt]; ok {
-				ended[wpt] = chans
-				delete(w.active, wpt)
+	for wpt, old := range batch.watches {
+		var newer []chan Event
+		for _, ch := range w.active[wpt] {
+			if slices.Contains(old, ch) {
+				ended[wpt] = append(ended[wpt], ch)
+			} else {
+				newer = append(newer, ch)
 			}
 		}
+		w.keep(wpt, newer)
 	}
 	w.mu.Unlock()
 

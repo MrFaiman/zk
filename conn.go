@@ -740,13 +740,13 @@ func isConnectionLoss(err error) bool {
 	return false
 }
 
-func (c *Conn) sendSetWatches(ctx context.Context, reqs []*setWatchesRequest) {
+func (c *Conn) sendSetWatches(ctx context.Context, batches []*watchBatch) {
 	// TODO: Pipeline these so queue all of them up before waiting on any
 	// response. That will require some investigation to make sure there
 	// aren't failure modes where a blocking write to the channel of requests
 	// could hang indefinitely and cause this goroutine to leak...
-	for _, req := range reqs {
-		_, err := c.request(ctx, opSetWatches, req, &setWatchesResponse{}, nil)
+	for _, batch := range batches {
+		_, err := c.request(ctx, opSetWatches, batch.req, &setWatchesResponse{}, nil)
 		if err == nil {
 			continue
 		}
@@ -755,7 +755,7 @@ func (c *Conn) sendSetWatches(ctx context.Context, reqs []*setWatchesRequest) {
 			return // they are restored on the next connection
 		}
 		// Trying again won't help, so don't let the owners wait forever.
-		c.watches.end(req, err)
+		c.watches.end(batch, err)
 	}
 }
 

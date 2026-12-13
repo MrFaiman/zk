@@ -305,8 +305,8 @@ func TestIntegration_AbandonedLockWatches(t *testing.T) {
 			t.Fatalf("got error %v, want %v", err, context.DeadlineExceeded)
 		}
 	}
-	if reqs := zk.watches.restore(0, bufferSize); len(reqs) != 0 {
-		t.Errorf("watches left behind: %+v", reqs[0])
+	if batches := zk.watches.restore(0, bufferSize); len(batches) != 0 {
+		t.Errorf("watches left behind: %+v", batches[0].req)
 	}
 
 	// The watch on the server is shared, so others must still get its event.

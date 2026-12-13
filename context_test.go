@@ -66,8 +66,8 @@ func TestRequestContext(t *testing.T) {
 		}
 		getEventually(t, c)
 
-		if reqs := c.watches.restore(0, bufferSize); len(reqs) != 0 {
-			t.Errorf("abandoned request registered a watch: %+v", reqs[0])
+		if batches := c.watches.restore(0, bufferSize); len(batches) != 0 {
+			t.Errorf("abandoned request registered a watch: %+v", batches[0].req)
 		}
 	})
 }
