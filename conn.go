@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -41,10 +42,12 @@ var ErrInvalidPath = errors.New("zk: invalid path")
 var DefaultLogger Logger = defaultLogger{}
 
 const (
-	bufferSize      = 1536 * 1024
-	eventChanSize   = 6
-	sendChanSize    = 16
-	protectedPrefix = "_c_"
+	bufferSize = 1536 * 1024
+	// minConnBufferSize is the size of a ping: the packet's length and a requestHeader.
+	minConnBufferSize = 4 + 8
+	eventChanSize     = 6
+	sendChanSize      = 16
+	protectedPrefix   = "_c_"
 )
 
 type watchType int
@@ -228,6 +231,13 @@ func ConnectContext(ctx context.Context, servers []string, sessionTimeout time.D
 		return nil, nil, errors.New("zk: server list must not be empty")
 	}
 
+	if sessionTimeout < time.Millisecond {
+		return nil, nil, fmt.Errorf("zk: session timeout %v is shorter than a millisecond", sessionTimeout)
+	}
+	// The server has the last word on the timeout, so it is fine to ask for less
+	// than an enormous value that the protocol has no room for.
+	sessionTimeoutMs := int32(min(sessionTimeout.Milliseconds(), math.MaxInt32))
+
 	srvs := FormatServers(servers)
 
 	// Randomize the order of the servers to avoid creating hotspots
@@ -258,6 +268,9 @@ func ConnectContext(ctx context.Context, servers []string, sessionTimeout time.D
 	for _, option := range options {
 		option(conn)
 	}
+	if len(conn.buf) < minConnBufferSize {
+		return nil, nil, fmt.Errorf("zk: connection buffer size %d is less than %d", len(conn.buf), minConnBufferSize)
+	}
 
 	var err error
 	if hp, ok := conn.hostProvider.(*DNSHostProvider); ok {
@@ -269,7 +282,7 @@ func ConnectContext(ctx context.Context, servers []string, sessionTimeout time.D
 		return nil, nil, err
 	}
 
-	conn.setTimeouts(int32(sessionTimeout / time.Millisecond))
+	conn.setTimeouts(sessionTimeoutMs)
 
 	// The loop must outlive ctx, so that Close can still end the session
 	// properly.
@@ -377,7 +390,7 @@ func WithMaxBufferSize(maxBufferSize int) ConnOption {
 // where znode is bigger than default 1mb.
 func WithMaxConnBufferSize(maxBufferSize int) ConnOption {
 	return func(c *Conn) {
-		c.buf = make([]byte, maxBufferSize)
+		c.buf = make([]byte, max(maxBufferSize, 0))
 	}
 }
 
@@ -860,6 +873,10 @@ func (c *Conn) authenticate() error {
 		c.lastZxid.Store(0)
 		c.setState(StateExpired)
 		return ErrSessionExpired
+	}
+
+	if r.TimeOut <= 0 {
+		return fmt.Errorf("server granted an invalid session timeout of %d ms", r.TimeOut)
 	}
 
 	c.sessionID.Store(r.SessionID)

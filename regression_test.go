@@ -3,6 +3,7 @@ package zk
 import (
 	"encoding/binary"
 	"errors"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -222,4 +223,73 @@ func TestReconnectRaces(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// A timeout that isn't positive used to crash the process in the send loop.
+func TestInvalidGrantedTimeout(t *testing.T) {
+	for _, timeout := range []int32{0, -1} {
+		synctest.Test(t, func(t *testing.T) {
+			c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+				if c.n > 1 {
+					c.serve()
+					return
+				}
+				if c.handshakeWith(&connectResponse{TimeOut: timeout, SessionID: 2, Passwd: emptyPassword}) == nil {
+					c.answer()
+				}
+			}))
+			getEventually(t, c)
+			if id := c.SessionID(); id != 1 {
+				t.Errorf("session ID is %d, want that of the valid session", id)
+			}
+		})
+	}
+}
+
+func TestConnectInvalidArguments(t *testing.T) {
+	tests := []struct {
+		name    string
+		timeout time.Duration
+		option  ConnOption
+	}{
+		{"zero timeout", 0, WithLogInfo(false)},
+		{"negative timeout", -time.Second, WithLogInfo(false)},
+		{"too short timeout", time.Microsecond, WithLogInfo(false)},
+		{"no buffer", time.Second, WithMaxConnBufferSize(0)},
+		{"negative buffer", time.Second, WithMaxConnBufferSize(-1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _, err := Connect([]string{"fake:2181"}, tt.timeout, tt.option,
+				WithDialer(fakeDialer(fakeConn.serve)), WithHostProvider(staticHosts{}), WithLogger(discardLogger{}))
+			if err == nil {
+				c.Close()
+				t.Error("Connect accepted it")
+			}
+		})
+	}
+}
+
+// More milliseconds than fit into the protocol's field used to wrap around.
+func TestHugeSessionTimeout(t *testing.T) {
+	got := make(chan int32, 1)
+	c, _, err := Connect([]string{"fake:2181"}, 30*24*time.Hour,
+		WithHostProvider(staticHosts{}), WithLogger(discardLogger{}),
+		WithDialer(fakeDialer(func(c fakeConn) {
+			var req connectRequest
+			if frame, err := c.readFrame(); err == nil {
+				decodePacket(frame, &req)
+			}
+			select {
+			case got <- req.TimeOut:
+			default:
+			}
+		})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if timeout := <-got; timeout != math.MaxInt32 {
+		t.Errorf("asked for a timeout of %d ms, want %d", timeout, math.MaxInt32)
+	}
 }
