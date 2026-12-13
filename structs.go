@@ -394,6 +394,10 @@ func (r *multiResponse) Decode(buf []byte) (int, error) {
 			w = reflect.ValueOf(&res.Err)
 		case opCreate:
 			w = reflect.ValueOf(&res.String)
+		case opCreate2, opCreateContainer, opCreateTTL:
+			// Servers answer with opCreate2 for all of these.
+			res.Stat = new(Stat)
+			w = reflect.ValueOf(&create2Response{&res.String, res.Stat})
 		case opSetData:
 			res.Stat = new(Stat)
 			w = reflect.ValueOf(res.Stat)
@@ -413,6 +417,12 @@ func (r *multiResponse) Decode(buf []byte) (int, error) {
 		}
 	}
 	return total, multiErr
+}
+
+// create2Response points to where its two parts belong.
+type create2Response struct {
+	Path *string
+	Stat *Stat
 }
 
 type watcherEvent struct {

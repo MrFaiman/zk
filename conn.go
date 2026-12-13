@@ -1600,9 +1600,19 @@ func (c *Conn) MultiContext(ctx context.Context, ops ...any) ([]MultiResponse, e
 	}
 	for _, op := range ops {
 		var opCode int32
-		switch op.(type) {
+		switch op := op.(type) {
 		case *CreateRequest:
-			opCode = opCreate
+			if op == nil {
+				return nil, errors.New("zk: nil operation")
+			}
+			createMode, err := parseCreateMode(op.Flags)
+			if err != nil {
+				return nil, err
+			}
+			if createMode.isTTL {
+				return nil, fmt.Errorf("Multi can't create nodes with a TTL: %w", ErrInvalidFlags)
+			}
+			opCode = createOpCode(createMode)
 		case *SetDataRequest:
 			opCode = opSetData
 		case *DeleteRequest:
