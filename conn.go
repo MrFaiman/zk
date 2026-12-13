@@ -15,7 +15,7 @@ Possible watcher events:
 
 import (
 	"context"
-	"crypto/rand"
+	crand "crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -23,6 +23,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"net"
 	"strings"
 	"sync"
@@ -83,6 +84,7 @@ type Conn struct {
 	state            atomic.Int32 // holds a State
 	xid              atomic.Uint32
 	lastConnected    time.Time    // when the last authenticated connection ended
+	shortLived       int          // number of connections in a row that ended right after they were accepted
 	withholdZxid     bool         // don't tell servers about lastZxid, see refusedZxid
 	sessionTimeoutMs atomic.Int32 // session timeout in milliseconds
 	passwd           []byte
@@ -496,6 +498,7 @@ func (c *Conn) connect(ctx context.Context) error {
 		return ErrClosing
 	}
 
+	pause := reconnectDelay(c.shortLived)
 	var retryStart bool
 	for {
 		if ctx.Err() != nil {
@@ -510,12 +513,16 @@ func (c *Conn) connect(ctx context.Context) error {
 
 		if retryStart {
 			c.flushUnsentRequests(ErrNoServer)
+			pause = time.Second
+		}
+		if pause > 0 {
 			select {
-			case <-time.After(time.Second):
+			case <-time.After(pause):
 				// pass
 			case <-c.shouldQuit:
 				return closing()
 			}
+			pause = 0
 		}
 
 		zkConn, err := c.dialer("tcp", c.Server(), c.connectTimeout)
@@ -528,6 +535,19 @@ func (c *Conn) connect(ctx context.Context) error {
 
 		c.logf("failed to connect to %s: %v", c.Server(), err)
 	}
+}
+
+// reconnectDelay returns how long to wait before connecting again after the
+// given number of connections in a row turned out to be short-lived. Servers
+// that accept the session only to drop it are probably in trouble already, and
+// the HostProvider doesn't ask for a break since it has seen a success. The delay
+// is random so that clients don't come back all at once.
+func reconnectDelay(shortLived int) time.Duration {
+	if shortLived == 0 {
+		return 0
+	}
+	limit := min(50*time.Millisecond<<min(shortLived-1, 10), time.Second)
+	return limit/2 + rand.N(limit/2)
 }
 
 // loop keeps the client connected until it is closed. Cancelling ctx drops the
@@ -587,7 +607,15 @@ func (c *Conn) runConnection(ctx context.Context) error {
 		return err
 	}
 	c.withholdZxid = false
-	defer func() { c.lastConnected = time.Now() }()
+	accepted := time.Now()
+	defer func() {
+		c.lastConnected = time.Now()
+		if c.lastConnected.Sub(accepted) < time.Second {
+			c.shortLived++
+		} else {
+			c.shortLived = 0
+		}
+	}()
 	c.infof("authenticated: id=%d, timeout=%d", c.SessionID(), c.sessionTimeoutMs.Load())
 	c.hostProvider.Connected() // mark success
 
@@ -1363,7 +1391,7 @@ func (c *Conn) CreateProtectedEphemeralSequentialContext(ctx context.Context, pa
 	}
 
 	var guid [16]byte
-	rand.Read(guid[:]) // never fails
+	crand.Read(guid[:]) // never fails
 
 	// path is valid, so it contains at least one slash.
 	slash := strings.LastIndex(path, "/")

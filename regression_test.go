@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -194,35 +195,37 @@ func TestCloseWaitsForShutdown(t *testing.T) {
 // Requests that race with reconnects, watch resets and SetLogger. Only
 // interesting with -race.
 func TestReconnectRaces(t *testing.T) {
-	c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
-		if c.handshake() != nil {
-			return
-		}
-		for range 3 {
-			hdr, _, err := c.readRequest()
-			if err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+			if c.handshake() != nil {
 				return
 			}
-			var body any
-			if hdr.Opcode == opGetData {
-				body = &getDataResponse{Data: []byte("ok")}
+			for range 3 {
+				hdr, _, err := c.readRequest()
+				if err != nil {
+					return
+				}
+				var body any
+				if hdr.Opcode == opGetData {
+					body = &getDataResponse{Data: []byte("ok")}
+				}
+				if c.reply(hdr.Xid, errOk, body) != nil {
+					return
+				}
 			}
-			if c.reply(hdr.Xid, errOk, body) != nil {
-				return
-			}
+		}))
+		c.AddAuth("digest", []byte("user:password"))
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for range 50 {
+					c.GetW("/x")
+					c.SetLogger(discardLogger{})
+				}
+			})
 		}
-	}))
-	c.AddAuth("digest", []byte("user:password"))
-	var wg sync.WaitGroup
-	for range 4 {
-		wg.Go(func() {
-			for range 50 {
-				c.GetW("/x")
-				c.SetLogger(discardLogger{})
-			}
-		})
-	}
-	wg.Wait()
+		wg.Wait()
+	})
 }
 
 // A timeout that isn't positive used to crash the process in the send loop.
@@ -292,4 +295,33 @@ func TestHugeSessionTimeout(t *testing.T) {
 	if timeout := <-got; timeout != math.MaxInt32 {
 		t.Errorf("asked for a timeout of %d ms, want %d", timeout, math.MaxInt32)
 	}
+}
+
+// With several servers there used to be no pause at all between attempts if every
+// server accepts the session and then drops it.
+func TestNoReconnectStorm(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var healthy atomic.Bool
+		var dials atomic.Int32
+		connectFake(t, fakeDialer(func(c fakeConn) {
+			dials.Add(1)
+			if c.handshake() == nil && healthy.Load() {
+				c.SetReadDeadline(time.Now().Add(2 * time.Second))
+				c.readRequest()
+			}
+		}))
+		time.Sleep(10 * time.Second)
+		if n := dials.Load(); n < 10 || n > 30 {
+			t.Errorf("%d connections in 10 s", n)
+		}
+
+		// A server that worked for a while is replaced right away.
+		healthy.Store(true)
+		time.Sleep(5 * time.Second)
+		dials.Store(0)
+		time.Sleep(20 * time.Second)
+		if n := dials.Load(); n != 10 {
+			t.Errorf("%d connections in 20 s that last 2 s each", n)
+		}
+	})
 }
