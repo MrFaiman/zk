@@ -20,11 +20,10 @@ var (
 
 // Lock is a mutual exclusion lock.
 type Lock struct {
-	c        *Conn
-	path     string
-	acl      []ACL
-	lockPath string
-	seq      int
+	c    *Conn
+	path string
+	acl  []ACL
+	node *protectedNode // nil unless this instance holds the lock
 }
 
 // NewLock creates a new lock instance using the provided connection, path, and acl.
@@ -91,16 +90,16 @@ func (l *Lock) TryLockContext(ctx context.Context) error {
 // lock queues up for the lock. Unless wait is set, it only succeeds if there is
 // no queue.
 func (l *Lock) lock(ctx context.Context, data []byte, wait bool) error {
-	if l.lockPath != "" {
+	if l.node != nil {
 		return ErrDeadlock
 	}
 
 	prefix := l.path + "/lock-"
 
-	path := ""
+	var node *protectedNode
 	var err error
 	for range 3 {
-		path, err = l.c.CreateProtectedEphemeralSequentialContext(ctx, prefix, data, l.acl)
+		node, err = l.c.createProtected(ctx, prefix, data, l.acl)
 		if errors.Is(err, ErrNoNode) {
 			// Create parent node.
 			parts := strings.Split(l.path, "/")
@@ -130,7 +129,7 @@ func (l *Lock) lock(ctx context.Context, data []byte, wait bool) error {
 		return err
 	}
 
-	seq, err := parseSeq(path)
+	seq, err := parseSeq(node.path)
 	if err != nil {
 		return err
 	}
@@ -139,18 +138,17 @@ func (l *Lock) lock(ctx context.Context, data []byte, wait bool) error {
 		if errors.Is(err, ErrLockHeld) {
 			// Don't return before the node is gone if that's possible, for the
 			// sake of others that only try.
-			if err := l.c.DeleteContext(ctx, path, -1); err == nil || errors.Is(err, ErrNoNode) {
+			if err := node.remove(ctx); err == nil || errors.Is(err, ErrNoNode) {
 				return ErrLockHeld
 			}
 		}
 		// Leave the queue, or everybody behind this node waits for a lock that
 		// nobody holds.
-		l.c.removeAbandoned(l.path, strings.TrimPrefix(path, l.path+"/"))
+		node.abandon()
 		return err
 	}
 
-	l.seq = seq
-	l.lockPath = path
+	l.node = node
 	return nil
 }
 
@@ -221,14 +219,13 @@ func (l *Lock) wait(ctx context.Context, seq int, block bool) error {
 // held it since. This instance is unlocked then and can be used again. After any
 // other error the lock is still held.
 func (l *Lock) Unlock() error {
-	if l.lockPath == "" {
+	if l.node == nil {
 		return ErrNotLocked
 	}
-	err := l.c.Delete(l.lockPath, -1)
+	err := l.node.remove(context.Background())
 	if err != nil && !errors.Is(err, ErrNoNode) {
 		return err
 	}
-	l.lockPath = ""
-	l.seq = 0
+	l.node = nil
 	return err
 }

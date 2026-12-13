@@ -3,6 +3,7 @@ package zk
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
@@ -124,6 +125,149 @@ func TestAbandonOnLaggingServer(t *testing.T) {
 		defer server.mu.Unlock()
 		if server.created != 1 || len(server.nodes) != 0 {
 			t.Errorf("%d nodes created, left behind: %q", server.created, server.nodes)
+		}
+	})
+}
+
+// The recovery path has to cope with foreign names that merely start with the
+// protected prefix, and with nodes directly below the root.
+func TestCreateProtectedRecovery(t *testing.T) {
+	for _, dir := range []string{"", "/dir"} {
+		t.Run("in "+dir+"/", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var created string
+				c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+					if c.handshake() != nil {
+						return
+					}
+					hdr, body, err := c.readRequest()
+					if err != nil {
+						return
+					}
+					if c.n == 1 {
+						// "Crash" after creating the node.
+						var req CreateRequest
+						if _, err := decodePacket(body, &req); err != nil {
+							t.Errorf("decoding create: %v", err)
+						}
+						created = req.Path + "0000000007"
+						return
+					}
+					if hdr.Opcode != opSync {
+						t.Errorf("listed the nodes without a sync: opcode %d", hdr.Opcode)
+					}
+					c.reply(hdr.Xid, errOk, &syncResponse{Path: max(dir, "/")})
+					if hdr, body, err = c.readRequest(); err != nil {
+						return
+					}
+					var req getChildren2Request
+					if _, err := decodePacket(body, &req); err != nil {
+						t.Errorf("decoding getChildren2: %v", err)
+					}
+					if want := max(dir, "/"); req.Path != want {
+						t.Errorf("listed %q, want %q", req.Path, want)
+					}
+					c.reply(hdr.Xid, errOk, &getChildren2Response{
+						Children: []string{"_c_short", strings.TrimPrefix(created, dir+"/")},
+					})
+					c.answer()
+				}))
+
+				got, err := c.CreateProtectedEphemeralSequential(dir+"/lock-", nil, WorldACL(PermAll))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != created {
+					t.Errorf("got %q, want %q", got, created)
+				}
+			})
+		})
+	}
+}
+
+// deleteServer answers delete requests with the given codes, one after the other,
+// and everything else with success. It records all requests.
+type deleteServer struct {
+	mu       sync.Mutex
+	codes    []ErrCode
+	requests []string
+}
+
+func (s *deleteServer) handle(c fakeConn) {
+	if c.handshake() != nil {
+		return
+	}
+	for {
+		hdr, body, err := c.readRequest()
+		if err != nil {
+			return
+		}
+		code, request := ErrCode(errOk), fmt.Sprintf("opcode %d", hdr.Opcode)
+		s.mu.Lock()
+		if hdr.Opcode == opDelete {
+			var req DeleteRequest
+			if _, err := decodePacket(body, &req); err == nil {
+				request = "delete " + req.Path
+			}
+			if len(s.codes) > 0 {
+				code, s.codes = s.codes[0], s.codes[1:]
+			}
+		}
+		s.requests = append(s.requests, request)
+		s.mu.Unlock()
+		if c.reply(hdr.Xid, code, nil) != nil {
+			return
+		}
+	}
+}
+
+// If the path is known, abandoning a node takes no search, and goes on until the
+// node is gone or there is no hope.
+func TestAbandonKnownNode(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		codes []ErrCode
+		want  int
+	}{
+		{"success", nil, 1},
+		{"already gone", []ErrCode{errNoNode}, 1},
+		{"not allowed", []ErrCode{errNoAuth}, 1},
+		{"temporary failures", []ErrCode{errOperationTimeout, errOperationTimeout}, 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := deleteServer{codes: tt.codes}
+				c, _ := connectFake(t, fakeDialer(server.handle))
+				n := &protectedNode{c: c, dir: "/l", prefix: "x-", path: "/l/x-0000000001"}
+				n.abandon()
+				time.Sleep(5 * time.Second)
+
+				server.mu.Lock()
+				defer server.mu.Unlock()
+				if want := slices.Repeat([]string{"delete " + n.path}, tt.want); !slices.Equal(server.requests, want) {
+					t.Errorf("got requests %q, want %q", server.requests, want)
+				}
+			})
+		})
+	}
+}
+
+// Once the session would have expired, the server has removed the node itself.
+func TestAbandonGivesUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := deleteServer{codes: slices.Repeat([]ErrCode{errOperationTimeout}, 1000)}
+		c, _ := connectFake(t, fakeDialer(server.handle))
+		(&protectedNode{c: c, dir: "/l", path: "/l/x"}).abandon()
+		time.Sleep(11 * time.Second) // the session timeout is 10 s
+		count := func() int {
+			server.mu.Lock()
+			defer server.mu.Unlock()
+			return len(server.requests)
+		}
+		before := count()
+		time.Sleep(10 * time.Second)
+		if after := count(); before < 50 || after != before {
+			t.Errorf("%d attempts within the session timeout, %d after it", before, after-before)
 		}
 	})
 }

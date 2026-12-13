@@ -100,62 +100,6 @@ func TestMalformedFrames(t *testing.T) {
 	}
 }
 
-// The recovery path has to cope with foreign names that merely start with the
-// protected prefix, and with nodes directly below the root.
-func TestCreateProtectedRecovery(t *testing.T) {
-	for _, dir := range []string{"", "/dir"} {
-		t.Run("in "+dir+"/", func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				var created string
-				c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
-					if c.handshake() != nil {
-						return
-					}
-					hdr, body, err := c.readRequest()
-					if err != nil {
-						return
-					}
-					if c.n == 1 {
-						// "Crash" after creating the node.
-						var req CreateRequest
-						if _, err := decodePacket(body, &req); err != nil {
-							t.Errorf("decoding create: %v", err)
-						}
-						created = req.Path + "0000000007"
-						return
-					}
-					if hdr.Opcode != opSync {
-						t.Errorf("listed the nodes without a sync: opcode %d", hdr.Opcode)
-					}
-					c.reply(hdr.Xid, errOk, &syncResponse{Path: max(dir, "/")})
-					if hdr, body, err = c.readRequest(); err != nil {
-						return
-					}
-					var req getChildren2Request
-					if _, err := decodePacket(body, &req); err != nil {
-						t.Errorf("decoding getChildren2: %v", err)
-					}
-					if want := max(dir, "/"); req.Path != want {
-						t.Errorf("listed %q, want %q", req.Path, want)
-					}
-					c.reply(hdr.Xid, errOk, &getChildren2Response{
-						Children: []string{"_c_short", strings.TrimPrefix(created, dir+"/")},
-					})
-					c.answer()
-				}))
-
-				got, err := c.CreateProtectedEphemeralSequential(dir+"/lock-", nil, WorldACL(PermAll))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got != created {
-					t.Errorf("got %q, want %q", got, created)
-				}
-			})
-		})
-	}
-}
-
 // Once Close returns, the client's goroutines are gone and the event channel is
 // closed.
 func TestCloseWaitsForShutdown(t *testing.T) {

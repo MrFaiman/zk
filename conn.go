@@ -16,9 +16,7 @@ Possible watcher events:
 import (
 	"bytes"
 	"context"
-	crand "crypto/rand"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -1213,104 +1211,11 @@ func (c *Conn) CreateProtectedEphemeralSequential(path string, data []byte, acl 
 // CreateProtectedEphemeralSequential, but gives up when ctx is done. If the
 // node may have been created by then, it is removed in the background.
 func (c *Conn) CreateProtectedEphemeralSequentialContext(ctx context.Context, path string, data []byte, acl []ACL) (string, error) {
-	if err := validatePath(path, true); err != nil {
+	n, err := c.createProtected(ctx, path, data, acl)
+	if err != nil {
 		return "", err
 	}
-
-	var guid [16]byte
-	crand.Read(guid[:]) // never fails
-
-	// path is valid, so it contains at least one slash.
-	slash := strings.LastIndex(path, "/")
-	dir, name := path[:slash], path[slash+1:]
-	protectedName := protectedPrefix + hex.EncodeToString(guid[:]) + "-" + name
-	// The parent in a form that is a valid path by itself.
-	parent := dir
-	if parent == "" {
-		parent = "/"
-	}
-
-	var err error
-	for range 3 {
-		var newPath string
-		newPath, err = c.CreateContext(ctx, dir+"/"+protectedName, data, FlagEphemeral|FlagSequence, acl)
-		switch {
-		case err == nil:
-			return newPath, nil
-		case errors.Is(err, ErrSessionExpired):
-			// No need to search for the node since it can't exist. Just try again.
-		case errors.Is(err, ErrConnectionClosed):
-			children, err := c.syncedChildren(ctx, parent)
-			if err != nil {
-				c.removeAbandoned(parent, protectedName)
-				return "", err
-			}
-			for _, child := range children {
-				if strings.HasPrefix(child, protectedName) {
-					return dir + "/" + child, nil
-				}
-			}
-		case ctx.Err() != nil:
-			c.removeAbandoned(parent, protectedName)
-			return "", err
-		default:
-			return "", err
-		}
-	}
-	return "", err
-}
-
-// syncedChildren lists the children of path, including those created on an earlier
-// connection. Without the sync, a server that lags behind may not know them yet.
-func (c *Conn) syncedChildren(ctx context.Context, path string) ([]string, error) {
-	if _, err := c.SyncContext(ctx, path); err != nil {
-		return nil, err
-	}
-	children, _, err := c.ChildrenContext(ctx, path)
-	return children, err
-}
-
-// removeAbandoned deletes, in the background, the ephemeral children of parent
-// whose names start with prefix. It is for nodes whose creator gave up on them,
-// which would otherwise stay around for as long as the session does.
-func (c *Conn) removeAbandoned(parent, prefix string) {
-	remove := func(ctx context.Context) error {
-		children, err := c.syncedChildren(ctx, parent)
-		if err != nil {
-			return err
-		}
-		for _, child := range children {
-			if !strings.HasPrefix(child, prefix) {
-				continue
-			}
-			err := c.DeleteContext(ctx, strings.TrimSuffix(parent, "/")+"/"+child, -1)
-			if err != nil && !errors.Is(err, ErrNoNode) {
-				return err
-			}
-		}
-		return nil
-	}
-
-	go func() {
-		// If the server can't be reached for this long, it expires the session
-		// and removes the nodes itself.
-		ctx, cancel := context.WithTimeout(context.Background(), c.session.timeout())
-		defer cancel()
-		for {
-			err := remove(ctx)
-			if err == nil || errors.Is(err, ErrNoNode) || errors.Is(err, ErrNoAuth) || errors.Is(err, ErrSessionExpired) {
-				return
-			}
-			select {
-			case <-time.After(100 * time.Millisecond):
-			case <-ctx.Done():
-				c.logf("failed to remove abandoned node %q below %q: %v", prefix, parent, err)
-				return
-			case <-c.shouldQuit:
-				return // ends the session, and the nodes with it
-			}
-		}
-	}()
+	return n.path, nil
 }
 
 // Delete deletes a znode.
