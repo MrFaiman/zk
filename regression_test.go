@@ -325,3 +325,19 @@ func TestNoReconnectStorm(t *testing.T) {
 		}
 	})
 }
+
+// Callers have to be able to tell that the connection is the problem.
+func TestWriteFailureIsConnectionClosed(t *testing.T) {
+	dial := fakeDialer(fakeConn.serve)
+	c, _ := connectFake(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
+		conn, err := dial(network, addr, timeout)
+		return &failingWriteConn{Conn: conn, ok: 1}, err // only the handshake
+	})
+	children, stat, err := c.Children("/x")
+	if !errors.Is(err, ErrConnectionClosed) || !strings.Contains(err.Error(), "injected write failure") {
+		t.Errorf("got error %v, want %v with the cause", err, ErrConnectionClosed)
+	}
+	if children != nil || stat != nil {
+		t.Errorf("got a result without a response: %v, %v", children, stat)
+	}
+}

@@ -959,7 +959,7 @@ func (c *Conn) sendData(ctx context.Context, req *request) error {
 	c.conn.SetWriteDeadline(time.Time{})
 	if err != nil {
 		c.takeRequest(req.xid)
-		req.fail(err)
+		req.fail(fmt.Errorf("%w: %w", ErrConnectionClosed, err))
 		c.conn.Close()
 		return err
 	}
