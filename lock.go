@@ -212,14 +212,20 @@ func (l *Lock) wait(ctx context.Context, seq int, block bool) error {
 
 // Unlock releases an acquired lock. If the lock is not currently acquired by
 // this Lock instance than ErrNotLocked is returned.
+//
+// ErrNoNode means that the lock node was already gone, for example because the
+// session has expired: the lock was lost some time ago and somebody else may have
+// held it since. This instance is unlocked then and can be used again. After any
+// other error the lock is still held.
 func (l *Lock) Unlock() error {
 	if l.lockPath == "" {
 		return ErrNotLocked
 	}
-	if err := l.c.Delete(l.lockPath, -1); err != nil {
+	err := l.c.Delete(l.lockPath, -1)
+	if err != nil && !errors.Is(err, ErrNoNode) {
 		return err
 	}
 	l.lockPath = ""
 	l.seq = 0
-	return nil
+	return err
 }

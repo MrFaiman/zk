@@ -219,3 +219,62 @@ func TestIntegration_LockForeignChildren(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Losing the lock node used to leave the instance locked forever.
+func TestIntegration_UnlockAfterNodeIsGone(t *testing.T) {
+	ts, err := StartTestCluster(t, 1, nil, logWriter{t: t, p: "[ZKERR] "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Stop()
+	zk, _, err := ts.ConnectAll()
+	if err != nil {
+		t.Fatalf("Connect returned error: %+v", err)
+	}
+	defer zk.Close()
+
+	l := NewLock(zk, "/test-lost", WorldACL(PermAll))
+	if err := l.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zk.Delete(l.lockPath, -1); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Unlock(); !errors.Is(err, ErrNoNode) {
+		t.Errorf("Unlock returned %v, want %v", err, ErrNoNode)
+	}
+	if err := l.Unlock(); !errors.Is(err, ErrNotLocked) {
+		t.Errorf("second Unlock returned %v, want %v", err, ErrNotLocked)
+	}
+	if err := l.Lock(); err != nil {
+		t.Errorf("can't lock again: %v", err)
+	}
+	if err := l.Unlock(); err != nil {
+		t.Error(err)
+	}
+}
+
+// Other failures leave it open whether the node is gone, so Unlock can be retried.
+func TestUnlockRetry(t *testing.T) {
+	codes := []ErrCode{errNoAuth, errOk}
+	c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+		if c.handshake() != nil {
+			return
+		}
+		for _, code := range codes {
+			hdr, _, err := c.readRequest()
+			if err != nil || c.reply(hdr.Xid, code, nil) != nil {
+				return
+			}
+		}
+		c.answer()
+	}))
+	l := NewLock(c, "/lock", nil)
+	l.lockPath = "/lock/lock-0000000001"
+	if err := l.Unlock(); !errors.Is(err, ErrNoAuth) {
+		t.Fatalf("Unlock returned %v, want %v", err, ErrNoAuth)
+	}
+	if err := l.Unlock(); err != nil {
+		t.Errorf("retry failed: %v", err)
+	}
+}
