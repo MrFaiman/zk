@@ -126,9 +126,10 @@ func TestRecoverFromLostData(t *testing.T) {
 				}
 			}
 			if keepSession {
-				// Relative to 0, every data watch would fire right away.
-				if len(server.setWatches) != 1 || server.setWatches[0].RelativeZxid != 1 {
-					t.Errorf("watches not restored relative to the last zxid: %+v", server.setWatches)
+				// The server would regard watches as up to date if they were
+				// relative to a zxid that it has not reached yet.
+				if len(server.setWatches) != 1 || server.setWatches[0].RelativeZxid != 0 {
+					t.Errorf("watches not restored relative to 0: %+v", server.setWatches)
 				}
 			} else if ev := <-watch; !errors.Is(ev.Err, ErrSessionExpired) {
 				t.Errorf("got watch event %+v, want %v", ev, ErrSessionExpired)

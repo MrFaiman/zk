@@ -606,7 +606,13 @@ func (c *Conn) runConnection(ctx context.Context) error {
 		}
 		return err
 	}
-	c.withholdZxid = false
+	if c.withholdZxid {
+		// The server may have an older state than the client has seen, so it can't
+		// tell what has changed since then. Restoring watches relative to 0 makes
+		// those fire that might have missed something.
+		c.lastZxid.Store(0)
+		c.withholdZxid = false
+	}
 	accepted := time.Now()
 	defer func() {
 		c.lastConnected = time.Now()
@@ -674,7 +680,7 @@ func (c *Conn) runConnection(ctx context.Context) error {
 // the zxid. In the normal case the server then reports the session as expired,
 // and everything starts afresh. The price is that, if the session did survive
 // such an outage, the client may end up on a server that is lagging behind and
-// briefly see older data than before.
+// briefly see older data than before, and watches fire without a change.
 func (c *Conn) refusedZxid(err error) bool {
 	timeout := time.Duration(c.sessionTimeoutMs.Load()) * time.Millisecond
 	return isHangup(err) && c.lastZxid.Load() != 0 && time.Since(c.lastConnected) > timeout
