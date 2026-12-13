@@ -110,7 +110,7 @@ func TestIntegration_NoQuorum(t *testing.T) {
 		t.Fatalf("Failed to connect and get session")
 	}
 	initialSessionID := zk.SessionID()
-	DefaultLogger.Printf("    Session established: id=%d, timeout=%d", zk.SessionID(), zk.sessionTimeoutMs.Load())
+	DefaultLogger.Printf("    Session established: id=%d, timeout=%d", zk.SessionID(), zk.session.timeoutMs.Load())
 
 	// Kill the ZooKeeper leader and wait for the session to reconnect.
 	DefaultLogger.Printf("    Kill the leader")

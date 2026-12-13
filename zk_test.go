@@ -982,7 +982,7 @@ func TestIntegration_ExpiringWatch(t *testing.T) {
 		t.Fatal("Children should return at least 1 child")
 	}
 
-	zk.sessionID.Store(99999)
+	zk.session.id.Store(99999)
 	zk.conn.Close()
 
 	select {

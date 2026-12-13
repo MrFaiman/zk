@@ -68,15 +68,10 @@ type authCreds struct {
 
 // Conn is the client connection and tracks all details for communication with the server.
 type Conn struct {
-	lastZxid         atomic.Int64
-	sessionID        atomic.Int64
-	state            atomic.Int32 // holds a State
-	xid              atomic.Uint32
-	lastConnected    time.Time    // when the last authenticated connection ended
-	shortLived       int          // number of connections in a row that ended right after they were accepted
-	withholdZxid     bool         // don't tell servers about lastZxid, see refusedZxid
-	sessionTimeoutMs atomic.Int32 // session timeout in milliseconds
-	passwd           []byte
+	session    *session
+	state      atomic.Int32 // holds a State
+	xid        atomic.Uint32
+	shortLived int // number of connections in a row that ended right after they were accepted
 
 	dialer         Dialer
 	hostProvider   HostProvider
@@ -90,8 +85,6 @@ type Conn struct {
 	closed         chan struct{}      // closed when the first call to Close returns
 	abort          context.CancelFunc // tears the connection down without waiting for the server
 	done           chan struct{}      // closed once all background goroutines have exited
-	pingInterval   time.Duration
-	recvTimeout    time.Duration
 	connectTimeout time.Duration
 	maxBufferSize  int
 
@@ -252,7 +245,7 @@ func ConnectContext(ctx context.Context, servers []string, sessionTimeout time.D
 		connectTimeout: 1 * time.Second,
 		sendChan:       make(chan *request, sendChanSize),
 		requests:       make(map[int32]*request),
-		passwd:         emptyPassword,
+		session:        newSession(sessionTimeoutMs),
 		logInfo:        true, // default is true for backwards compatibility
 		buf:            make([]byte, bufferSize),
 		resendZkAuthFn: resendZkAuth,
@@ -279,8 +272,6 @@ func ConnectContext(ctx context.Context, servers []string, sessionTimeout time.D
 	if err != nil {
 		return nil, nil, err
 	}
-
-	conn.setTimeouts(sessionTimeoutMs)
 
 	// The loop must outlive ctx, so that Close can still end the session
 	// properly.
@@ -433,7 +424,7 @@ func (c *Conn) State() State {
 
 // SessionID returns the current session id of the connection.
 func (c *Conn) SessionID() int64 {
-	return c.sessionID.Load()
+	return c.session.id.Load()
 }
 
 // SetLogger sets the logger to be used for printing errors.
@@ -461,13 +452,6 @@ func (c *Conn) infof(format string, args ...any) {
 		return
 	}
 	c.logf(format, args...)
-}
-
-func (c *Conn) setTimeouts(sessionTimeoutMs int32) {
-	c.sessionTimeoutMs.Store(sessionTimeoutMs)
-	sessionTimeout := time.Duration(sessionTimeoutMs) * time.Millisecond
-	c.recvTimeout = sessionTimeout * 2 / 3
-	c.pingInterval = c.recvTimeout / 2
 }
 
 func (c *Conn) setState(state State) {
@@ -592,42 +576,41 @@ func (c *Conn) runConnection(ctx context.Context) error {
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 
-	if err := c.authenticate(); err != nil {
+	restoreFrom, err := c.authenticate()
+	if err != nil {
+		gaveUpZxid := c.session.failed(err)
+		expired := errors.Is(err, ErrSessionExpired)
+		if expired {
+			c.setState(StateExpired)
+		}
 		c.logf("authentication failed: %s", err)
-		if errors.Is(err, ErrSessionExpired) {
+		if expired {
 			c.watches.endAll(err)
-		} else if !c.withholdZxid && c.refusedZxid(err) {
+		}
+		if gaveUpZxid {
 			c.logf("no server accepted the session for longer than its timeout, retrying without the last seen zxid")
-			c.withholdZxid = true
 		}
 		return err
 	}
-	if c.withholdZxid {
-		// The server may have an older state than the client has seen, so it can't
-		// tell what has changed since then. Restoring watches relative to 0 makes
-		// those fire that might have missed something.
-		c.lastZxid.Store(0)
-		c.withholdZxid = false
-	}
+	c.setState(StateHasSession)
 	accepted := time.Now()
 	defer func() {
-		c.lastConnected = time.Now()
-		if c.lastConnected.Sub(accepted) < time.Second {
+		c.session.disconnected()
+		if time.Since(accepted) < time.Second {
 			c.shortLived++
 		} else {
 			c.shortLived = 0
 		}
 	}()
-	c.infof("authenticated: id=%d, timeout=%d", c.SessionID(), c.sessionTimeoutMs.Load())
+	c.infof("authenticated: id=%d, timeout=%d", c.SessionID(), c.session.timeoutMs.Load())
 	c.hostProvider.Connected() // mark success
 
-	// Watches have to be restored relative to what was seen on the previous
-	// connection, so build the requests before the receive loop moves lastZxid.
+	// Build the requests before new watches can be set on this connection.
 	//
 	// By default servers reject packets of more than 1 MB, but that is configurable.
 	// Like the Java client, stay well below. The length of a packet isn't part of
 	// the limit, but goes into the buffer as well.
-	setWatches := c.watches.restore(c.lastZxid.Load(), min(128*1024, len(c.buf)-4))
+	setWatches := c.watches.restore(restoreFrom, min(128*1024, len(c.buf)-4))
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -668,33 +651,6 @@ func (c *Conn) runConnection(ctx context.Context) error {
 	}
 	wg.Wait()
 	return nil
-}
-
-// refusedZxid reports whether servers probably keep refusing the client because
-// of the last zxid it has seen, given the error of the latest handshake.
-//
-// A server whose state is older than what the client has seen hangs up without
-// a reply, so that the client looks for one that is up to date. If the ensemble
-// lost its data there is no such server, and the client would go on forever. So
-// after trying in vain for longer than the session timeout, it stops mentioning
-// the zxid. In the normal case the server then reports the session as expired,
-// and everything starts afresh. The price is that, if the session did survive
-// such an outage, the client may end up on a server that is lagging behind and
-// briefly see older data than before, and watches fire without a change.
-func (c *Conn) refusedZxid(err error) bool {
-	timeout := time.Duration(c.sessionTimeoutMs.Load()) * time.Millisecond
-	return isHangup(err) && c.lastZxid.Load() != 0 && time.Since(c.lastConnected) > timeout
-}
-
-// isHangup reports whether err means that the other side ended the connection,
-// in whatever way. Servers close it properly, but a proxy in between may well
-// reset it.
-func isHangup(err error) bool {
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-	var opErr *net.OpError
-	return errors.As(err, &opErr) && !opErr.Timeout()
 }
 
 func (c *Conn) flushUnsentRequests(err error) {
@@ -759,72 +715,38 @@ func (c *Conn) sendSetWatches(ctx context.Context, batches []*watchBatch) {
 	}
 }
 
-// handshakeTimeout returns how long to wait for a server to accept the session.
-// With a very short session timeout a slow server needs some extra time. Apart
-// from that, waiting for longer than recvTimeout means to hang on to a dead
-// connection while the session expires.
-func handshakeTimeout(recvTimeout time.Duration) time.Duration {
-	return min(recvTimeout*10, max(recvTimeout, 5*time.Second))
-}
-
-func (c *Conn) authenticate() error {
+// authenticate performs the handshake on a new connection. It returns the zxid that
+// watches have to be restored from.
+func (c *Conn) authenticate() (restoreFrom int64, err error) {
 	buf := make([]byte, 256)
 
-	lastZxid := c.lastZxid.Load()
-	if c.withholdZxid {
-		lastZxid = 0
-	}
-
 	// Encode and send a connect request.
-	n, err := encodePacket(buf[4:], &connectRequest{
-		ProtocolVersion: protocolVersion,
-		LastZxidSeen:    lastZxid,
-		TimeOut:         c.sessionTimeoutMs.Load(),
-		SessionID:       c.SessionID(),
-		Passwd:          c.passwd,
-	})
+	n, err := encodePacket(buf[4:], c.session.handshake())
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	binary.BigEndian.PutUint32(buf[:4], uint32(n))
 
-	c.conn.SetDeadline(time.Now().Add(handshakeTimeout(c.recvTimeout)))
+	c.conn.SetDeadline(time.Now().Add(c.session.handshakeTimeout()))
 	defer c.conn.SetDeadline(time.Time{})
 	_, err = c.conn.Write(buf[:n+4])
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	// Receive and decode a connect response.
 	frame, err := c.readFrame(c.conn, buf)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	r := connectResponse{}
 	_, err = decodePacket(frame, &r)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if r.SessionID == 0 {
-		c.sessionID.Store(0)
-		c.passwd = emptyPassword
-		c.lastZxid.Store(0)
-		c.setState(StateExpired)
-		return ErrSessionExpired
-	}
-
-	if r.TimeOut <= 0 {
-		return fmt.Errorf("server granted an invalid session timeout of %d ms", r.TimeOut)
-	}
-
-	c.sessionID.Store(r.SessionID)
-	c.setTimeouts(r.TimeOut)
-	c.passwd = r.Passwd
-	c.setState(StateHasSession)
-
-	return nil
+	return c.session.accepted(&r)
 }
 
 // sendData writes req to the connection. A non-nil error means the connection
@@ -860,7 +782,7 @@ func (c *Conn) sendData(ctx context.Context, req *request) error {
 	c.requests[req.xid] = req
 	c.requestsLock.Unlock()
 
-	c.conn.SetWriteDeadline(time.Now().Add(c.recvTimeout))
+	c.conn.SetWriteDeadline(time.Now().Add(c.session.recvTimeout()))
 	_, err = c.conn.Write(c.buf[:n+4])
 	c.conn.SetWriteDeadline(time.Time{})
 	if err != nil {
@@ -874,7 +796,7 @@ func (c *Conn) sendData(ctx context.Context, req *request) error {
 }
 
 func (c *Conn) sendLoop(ctx context.Context) error {
-	pingTicker := time.NewTicker(c.pingInterval)
+	pingTicker := time.NewTicker(c.session.pingInterval())
 	defer pingTicker.Stop()
 
 	for {
@@ -891,7 +813,7 @@ func (c *Conn) sendLoop(ctx context.Context) error {
 
 			binary.BigEndian.PutUint32(c.buf[:4], uint32(n))
 
-			c.conn.SetWriteDeadline(time.Now().Add(c.recvTimeout))
+			c.conn.SetWriteDeadline(time.Now().Add(c.session.recvTimeout()))
 			_, err = c.conn.Write(c.buf[:n+4])
 			c.conn.SetWriteDeadline(time.Time{})
 			if err != nil {
@@ -941,7 +863,7 @@ func (c *Conn) recvLoop(conn net.Conn) error {
 	}
 	buf := make([]byte, sz)
 	for {
-		if err := conn.SetReadDeadline(time.Now().Add(c.recvTimeout)); err != nil {
+		if err := conn.SetReadDeadline(time.Now().Add(c.session.recvTimeout())); err != nil {
 			c.logf("failed to set connection deadline: %v", err)
 		}
 		frame, err := c.readFrame(conn, buf)
@@ -981,9 +903,7 @@ func (c *Conn) recvLoop(conn net.Conn) error {
 		case res.Xid < 0:
 			c.logf("Xid < 0 (%d) but not ping or watcher event", res.Xid)
 		default:
-			if res.Zxid > 0 {
-				c.lastZxid.Store(res.Zxid)
-			}
+			c.session.saw(res.Zxid)
 
 			req, ok := c.takeRequest(res.Xid)
 			if !ok {
@@ -1364,8 +1284,7 @@ func (c *Conn) removeAbandoned(parent, prefix string) {
 	go func() {
 		// If the server can't be reached for this long, it expires the session
 		// and removes the nodes itself.
-		timeout := time.Duration(c.sessionTimeoutMs.Load()) * time.Millisecond
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		ctx, cancel := context.WithTimeout(context.Background(), c.session.timeout())
 		defer cancel()
 		for {
 			err := remove(ctx)
