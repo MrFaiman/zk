@@ -25,6 +25,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1164,6 +1165,22 @@ func (c *Conn) addWatcher(path string, watchType watchType) <-chan Event {
 	wpt := watchPathType{path, watchType}
 	c.watchers[wpt] = append(c.watchers[wpt], ch)
 	return ch
+}
+
+// removeWatcher forgets about a channel returned by addWatcher, so that it can be
+// garbage collected and isn't restored after reconnecting. The server isn't told;
+// it has no more than one watch per path anyway.
+func (c *Conn) removeWatcher(path string, watchType watchType, ch <-chan Event) {
+	c.watchersLock.Lock()
+	defer c.watchersLock.Unlock()
+
+	wpt := watchPathType{path, watchType}
+	watchers := slices.DeleteFunc(c.watchers[wpt], func(w chan Event) bool { return w == ch })
+	if len(watchers) == 0 {
+		delete(c.watchers, wpt)
+	} else {
+		c.watchers[wpt] = watchers
+	}
 }
 
 // request sends a request and waits for its outcome. It gives up when ctx is
