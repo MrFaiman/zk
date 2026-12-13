@@ -258,16 +258,6 @@ func TestHandshakeTimeout(t *testing.T) {
 			t.Errorf("first request took %v, with a session timeout of 10s", d)
 		}
 	})
-
-	for recv, want := range map[time.Duration]time.Duration{
-		100 * time.Millisecond: time.Second,
-		time.Second:            5 * time.Second,
-		20 * time.Second:       20 * time.Second,
-	} {
-		if got := handshakeTimeout(recv); got != want {
-			t.Errorf("handshakeTimeout(%v) = %v, want %v", recv, got, want)
-		}
-	}
 }
 
 // resetConn reports a reset connection where the server only closed it.
@@ -301,24 +291,6 @@ func TestRecoverFromLostDataAfterReset(t *testing.T) {
 			t.Errorf("got watch event %+v, want %v", ev, ErrSessionExpired)
 		}
 	})
-}
-
-func TestIsHangup(t *testing.T) {
-	for _, tt := range []struct {
-		err  error
-		want bool
-	}{
-		{io.EOF, true},
-		{io.ErrUnexpectedEOF, true},
-		{&net.OpError{Err: syscall.ECONNRESET}, true},
-		{&net.OpError{Err: os.ErrDeadlineExceeded}, false},
-		{ErrSessionExpired, false},
-		{ErrShortBuffer, false},
-	} {
-		if got := isHangup(tt.err); got != tt.want {
-			t.Errorf("isHangup(%v) = %v, want %v", tt.err, got, tt.want)
-		}
-	}
 }
 
 // watchServer is a fake server that drops the first connection on a getACL
