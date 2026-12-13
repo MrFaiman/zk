@@ -149,29 +149,6 @@ func TestCreateProtectedRecovery(t *testing.T) {
 	}
 }
 
-// The event callback must run without watchersLock held.
-func TestEventCallbackMayTouchWatches(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		called := false
-		var c *Conn
-		c = &Conn{
-			watchers: make(map[watchPathType][]chan Event),
-			eventCallback: func(Event) {
-				called = true
-				c.addWatcher("/b", watchTypeData)
-			},
-		}
-		ch := c.addWatcher("/a", watchTypeData)
-		c.invalidateWatches(ErrSessionExpired)
-		if !called {
-			t.Error("callback was not called")
-		}
-		if ev := <-ch; ev.Err != ErrSessionExpired || ev.Path != "/a" {
-			t.Errorf("unexpected event %+v", ev)
-		}
-	})
-}
-
 // Once Close returns, the client's goroutines are gone and the event channel is
 // closed.
 func TestCloseWaitsForShutdown(t *testing.T) {

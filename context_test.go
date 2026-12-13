@@ -66,10 +66,8 @@ func TestRequestContext(t *testing.T) {
 		}
 		getEventually(t, c)
 
-		c.watchersLock.Lock()
-		defer c.watchersLock.Unlock()
-		if len(c.watchers) != 0 {
-			t.Errorf("abandoned request registered a watch: %v", c.watchers)
+		if reqs := c.watches.restore(0, bufferSize); len(reqs) != 0 {
+			t.Errorf("abandoned request registered a watch: %+v", reqs[0])
 		}
 	})
 }
