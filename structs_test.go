@@ -1,6 +1,7 @@
 package zk
 
 import (
+	"math"
 	"reflect"
 	"testing"
 )
@@ -80,5 +81,33 @@ func BenchmarkEncode(b *testing.B) {
 		if _, err := encodePacket(buf, st); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestMultiCreate2Response(t *testing.T) {
+	buf := make([]byte, 1024)
+	n := 0
+	stat := Stat{Czxid: 7, EphemeralOwner: math.MinInt64}
+	for _, part := range []any{
+		&multiHeader{opCreate2, false, 0}, &createResponse{Path: "/c"}, &stat,
+		&multiHeader{opDelete, false, 0},
+		&multiHeader{-1, true, -1},
+	} {
+		n2, err := encodePacket(buf[n:], part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n += n2
+	}
+
+	var res multiResponse
+	if _, err := decodePacket(buf[:n], &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Ops) != 2 {
+		t.Fatalf("decoded %d results, want 2", len(res.Ops))
+	}
+	if op := res.Ops[0]; op.String != "/c" || op.Stat == nil || *op.Stat != stat {
+		t.Errorf("wrong result: %+v", op)
 	}
 }

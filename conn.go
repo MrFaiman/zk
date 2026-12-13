@@ -14,15 +14,19 @@ Possible watcher events:
 */
 
 import (
+	"bytes"
 	"context"
-	"crypto/rand"
+	crand "crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"math/rand/v2"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,10 +45,12 @@ var ErrInvalidPath = errors.New("zk: invalid path")
 var DefaultLogger Logger = defaultLogger{}
 
 const (
-	bufferSize      = 1536 * 1024
-	eventChanSize   = 6
-	sendChanSize    = 16
-	protectedPrefix = "_c_"
+	bufferSize = 1536 * 1024
+	// minConnBufferSize is the size of a ping: the packet's length and a requestHeader.
+	minConnBufferSize = 4 + 8
+	eventChanSize     = 6
+	sendChanSize      = 16
+	protectedPrefix   = "_c_"
 )
 
 type watchType int
@@ -80,6 +86,7 @@ type Conn struct {
 	state            atomic.Int32 // holds a State
 	xid              atomic.Uint32
 	lastConnected    time.Time    // when the last authenticated connection ended
+	shortLived       int          // number of connections in a row that ended right after they were accepted
 	withholdZxid     bool         // don't tell servers about lastZxid, see refusedZxid
 	sessionTimeoutMs atomic.Int32 // session timeout in milliseconds
 	passwd           []byte
@@ -211,6 +218,16 @@ func ConnectWithDialer(servers []string, sessionTimeout time.Duration, dialer Di
 // the session timeout it's possible to reestablish a connection to a different
 // server and keep the same session. This is means any ephemeral nodes and
 // watches are maintained.
+//
+// If the session expires, all watches end with an EventNotWatching event whose Err
+// is ErrSessionExpired, and the ephemeral nodes are gone. The connection goes on
+// with a new session; there is no need to connect again. While the client is merely
+// disconnected, watches stay silent. They are restored on the next connection and
+// report what has changed in the meantime.
+//
+// The returned channel gets all session and watch events. It only has room for a
+// few, and events are dropped while it is full. So either keep reading from it or
+// use WithEventCallback, which doesn't miss any.
 func Connect(servers []string, sessionTimeout time.Duration, options ...ConnOption) (*Conn, <-chan Event, error) {
 	return ConnectContext(context.Background(), servers, sessionTimeout, options...)
 }
@@ -227,6 +244,13 @@ func ConnectContext(ctx context.Context, servers []string, sessionTimeout time.D
 	if len(servers) == 0 {
 		return nil, nil, errors.New("zk: server list must not be empty")
 	}
+
+	if sessionTimeout < time.Millisecond {
+		return nil, nil, fmt.Errorf("zk: session timeout %v is shorter than a millisecond", sessionTimeout)
+	}
+	// The server has the last word on the timeout, so it is fine to ask for less
+	// than an enormous value that the protocol has no room for.
+	sessionTimeoutMs := int32(min(sessionTimeout.Milliseconds(), math.MaxInt32))
 
 	srvs := FormatServers(servers)
 
@@ -258,6 +282,9 @@ func ConnectContext(ctx context.Context, servers []string, sessionTimeout time.D
 	for _, option := range options {
 		option(conn)
 	}
+	if len(conn.buf) < minConnBufferSize {
+		return nil, nil, fmt.Errorf("zk: connection buffer size %d is less than %d", len(conn.buf), minConnBufferSize)
+	}
 
 	var err error
 	if hp, ok := conn.hostProvider.(*DNSHostProvider); ok {
@@ -269,7 +296,7 @@ func ConnectContext(ctx context.Context, servers []string, sessionTimeout time.D
 		return nil, nil, err
 	}
 
-	conn.setTimeouts(int32(sessionTimeout / time.Millisecond))
+	conn.setTimeouts(sessionTimeoutMs)
 
 	// The loop must outlive ctx, so that Close can still end the session
 	// properly.
@@ -377,7 +404,7 @@ func WithMaxBufferSize(maxBufferSize int) ConnOption {
 // where znode is bigger than default 1mb.
 func WithMaxConnBufferSize(maxBufferSize int) ConnOption {
 	return func(c *Conn) {
-		c.buf = make([]byte, maxBufferSize)
+		c.buf = make([]byte, max(maxBufferSize, 0))
 	}
 }
 
@@ -483,6 +510,7 @@ func (c *Conn) connect(ctx context.Context) error {
 		return ErrClosing
 	}
 
+	pause := reconnectDelay(c.shortLived)
 	var retryStart bool
 	for {
 		if ctx.Err() != nil {
@@ -497,12 +525,16 @@ func (c *Conn) connect(ctx context.Context) error {
 
 		if retryStart {
 			c.flushUnsentRequests(ErrNoServer)
+			pause = time.Second
+		}
+		if pause > 0 {
 			select {
-			case <-time.After(time.Second):
+			case <-time.After(pause):
 				// pass
 			case <-c.shouldQuit:
 				return closing()
 			}
+			pause = 0
 		}
 
 		zkConn, err := c.dialer("tcp", c.Server(), c.connectTimeout)
@@ -515,6 +547,19 @@ func (c *Conn) connect(ctx context.Context) error {
 
 		c.logf("failed to connect to %s: %v", c.Server(), err)
 	}
+}
+
+// reconnectDelay returns how long to wait before connecting again after the
+// given number of connections in a row turned out to be short-lived. Servers
+// that accept the session only to drop it are probably in trouble already, and
+// the HostProvider doesn't ask for a break since it has seen a success. The delay
+// is random so that clients don't come back all at once.
+func reconnectDelay(shortLived int) time.Duration {
+	if shortLived == 0 {
+		return 0
+	}
+	limit := min(50*time.Millisecond<<min(shortLived-1, 10), time.Second)
+	return limit/2 + rand.N(limit/2)
 }
 
 // loop keeps the client connected until it is closed. Cancelling ctx drops the
@@ -573,8 +618,22 @@ func (c *Conn) runConnection(ctx context.Context) error {
 		}
 		return err
 	}
-	c.withholdZxid = false
-	defer func() { c.lastConnected = time.Now() }()
+	if c.withholdZxid {
+		// The server may have an older state than the client has seen, so it can't
+		// tell what has changed since then. Restoring watches relative to 0 makes
+		// those fire that might have missed something.
+		c.lastZxid.Store(0)
+		c.withholdZxid = false
+	}
+	accepted := time.Now()
+	defer func() {
+		c.lastConnected = time.Now()
+		if c.lastConnected.Sub(accepted) < time.Second {
+			c.shortLived++
+		} else {
+			c.shortLived = 0
+		}
+	}()
 	c.infof("authenticated: id=%d, timeout=%d", c.SessionID(), c.sessionTimeoutMs.Load())
 	c.hostProvider.Connected() // mark success
 
@@ -633,10 +692,21 @@ func (c *Conn) runConnection(ctx context.Context) error {
 // the zxid. In the normal case the server then reports the session as expired,
 // and everything starts afresh. The price is that, if the session did survive
 // such an outage, the client may end up on a server that is lagging behind and
-// briefly see older data than before.
+// briefly see older data than before, and watches fire without a change.
 func (c *Conn) refusedZxid(err error) bool {
 	timeout := time.Duration(c.sessionTimeoutMs.Load()) * time.Millisecond
-	return errors.Is(err, io.EOF) && c.lastZxid.Load() != 0 && time.Since(c.lastConnected) > timeout
+	return isHangup(err) && c.lastZxid.Load() != 0 && time.Since(c.lastConnected) > timeout
+}
+
+// isHangup reports whether err means that the other side ended the connection,
+// in whatever way. Servers close it properly, but a proxy in between may well
+// reset it.
+func isHangup(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && !opErr.Timeout()
 }
 
 func (c *Conn) flushUnsentRequests(err error) {
@@ -708,6 +778,34 @@ func (c *Conn) invalidateWatches(err error) {
 	c.watchers = make(map[watchPathType][]chan Event)
 	c.watchersLock.Unlock()
 
+	c.notifyNotWatching(invalidated, err)
+}
+
+// invalidateWatchesIn is like invalidateWatches for the watches in req only.
+func (c *Conn) invalidateWatchesIn(req *setWatchesRequest, err error) {
+	invalidated := make(map[watchPathType][]chan Event)
+	c.watchersLock.Lock()
+	for wType, paths := range map[watchType][]string{
+		watchTypeData:  req.DataWatches,
+		watchTypeExist: req.ExistWatches,
+		watchTypeChild: req.ChildWatches,
+	} {
+		for _, path := range paths {
+			wpt := watchPathType{path, wType}
+			if watchers, ok := c.watchers[wpt]; ok {
+				invalidated[wpt] = watchers
+				delete(c.watchers, wpt)
+			}
+		}
+	}
+	c.watchersLock.Unlock()
+
+	c.notifyNotWatching(invalidated, err)
+}
+
+// notifyNotWatching tells the owners of watches, which are not in c.watchers
+// anymore, that there won't be another event.
+func (c *Conn) notifyNotWatching(invalidated map[watchPathType][]chan Event, err error) {
 	for pathType, watchers := range invalidated {
 		ev := Event{Type: EventNotWatching, State: StateDisconnected, Path: pathType.path, Err: err}
 		c.sendEvent(ev) // also publish globally
@@ -717,6 +815,10 @@ func (c *Conn) invalidateWatches(err error) {
 		}
 	}
 }
+
+// setWatchesOverhead is the size of a packet with a setWatchesRequest without any
+// paths: the header, the zxid and the lengths of three lists.
+const setWatchesOverhead = 8 + 8 + 3*4
 
 // setWatchesRequests returns the requests that restore all current watches.
 func (c *Conn) setWatchesRequests() []*setWatchesRequest {
@@ -733,7 +835,7 @@ func (c *Conn) setWatchesRequests() []*setWatchesRequest {
 	// conservative in that we limit requests to 128kb (since server limit is
 	// is actually configurable and could conceivably be configured smaller
 	// than default of 1mb).
-	limit := 128 * 1024
+	limit := min(128*1024, len(c.buf)-4) // the length of the packet comes on top
 	if c.setWatchLimit > 0 {
 		limit = c.setWatchLimit
 	}
@@ -753,7 +855,7 @@ func (c *Conn) setWatchesRequests() []*setWatchesRequest {
 				// add to set of requests that we'll send
 				reqs = append(reqs, req)
 			}
-			sizeSoFar = 28 // fixed overhead of a set-watches packet
+			sizeSoFar = setWatchesOverhead // fixed overhead of a set-watches packet
 			req = &setWatchesRequest{
 				RelativeZxid: lastZxid,
 				DataWatches:  make([]string, 0),
@@ -782,16 +884,33 @@ func (c *Conn) setWatchesRequests() []*setWatchesRequest {
 	return reqs
 }
 
+// isConnectionLoss reports whether a request failed with err because there is no
+// connection, rather than because of the request itself.
+func isConnectionLoss(err error) bool {
+	for _, target := range []error{ErrConnectionClosed, ErrSessionExpired, ErrNoServer, ErrClosing} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Conn) sendSetWatches(ctx context.Context, reqs []*setWatchesRequest) {
 	// TODO: Pipeline these so queue all of them up before waiting on any
 	// response. That will require some investigation to make sure there
 	// aren't failure modes where a blocking write to the channel of requests
 	// could hang indefinitely and cause this goroutine to leak...
 	for _, req := range reqs {
-		if _, err := c.request(ctx, opSetWatches, req, &setWatchesResponse{}, nil); err != nil {
-			c.logf("Failed to set previous watches: %v", err)
-			return
+		_, err := c.request(ctx, opSetWatches, req, &setWatchesResponse{}, nil)
+		if err == nil {
+			continue
 		}
+		c.logf("Failed to set previous watches: %v", err)
+		if ctx.Err() != nil || isConnectionLoss(err) {
+			return // they are restored on the next connection
+		}
+		// Trying again won't help, so don't let the owners wait forever.
+		c.invalidateWatchesIn(req, err)
 	}
 }
 
@@ -851,6 +970,10 @@ func (c *Conn) authenticate() error {
 		return ErrSessionExpired
 	}
 
+	if r.TimeOut <= 0 {
+		return fmt.Errorf("server granted an invalid session timeout of %d ms", r.TimeOut)
+	}
+
 	c.sessionID.Store(r.SessionID)
 	c.setTimeouts(r.TimeOut)
 	c.passwd = r.Passwd
@@ -897,7 +1020,7 @@ func (c *Conn) sendData(ctx context.Context, req *request) error {
 	c.conn.SetWriteDeadline(time.Time{})
 	if err != nil {
 		c.takeRequest(req.xid)
-		req.fail(err)
+		req.fail(fmt.Errorf("%w: %w", ErrConnectionClosed, err))
 		c.conn.Close()
 		return err
 	}
@@ -1055,6 +1178,22 @@ func (c *Conn) addWatcher(path string, watchType watchType) <-chan Event {
 	return ch
 }
 
+// removeWatcher forgets about a channel returned by addWatcher, so that it can be
+// garbage collected and isn't restored after reconnecting. The server isn't told;
+// it has no more than one watch per path anyway.
+func (c *Conn) removeWatcher(path string, watchType watchType, ch <-chan Event) {
+	c.watchersLock.Lock()
+	defer c.watchersLock.Unlock()
+
+	wpt := watchPathType{path, watchType}
+	watchers := slices.DeleteFunc(c.watchers[wpt], func(w chan Event) bool { return w == ch })
+	if len(watchers) == 0 {
+		delete(c.watchers, wpt)
+	} else {
+		c.watchers[wpt] = watchers
+	}
+}
+
 // request sends a request and waits for its outcome. It gives up when ctx is
 // done or the client is closed, in which case the server may or may not process
 // the request.
@@ -1119,12 +1258,17 @@ func (c *Conn) AddAuthContext(ctx context.Context, scheme string, auth []byte) e
 	// only single password for given user with users being unique.
 	obj := authCreds{
 		scheme: scheme,
-		auth:   auth,
+		auth:   bytes.Clone(auth), // the caller may reuse it
 	}
 
 	c.credsMu.Lock()
-	c.creds = append(c.creds, obj)
-	c.credsMu.Unlock()
+	defer c.credsMu.Unlock()
+	known := slices.ContainsFunc(c.creds, func(cred authCreds) bool {
+		return cred.scheme == obj.scheme && bytes.Equal(cred.auth, obj.auth)
+	})
+	if !known {
+		c.creds = append(c.creds, obj)
+	}
 
 	return nil
 }
@@ -1335,7 +1479,7 @@ func (c *Conn) CreateProtectedEphemeralSequentialContext(ctx context.Context, pa
 	}
 
 	var guid [16]byte
-	rand.Read(guid[:]) // never fails
+	crand.Read(guid[:]) // never fails
 
 	// path is valid, so it contains at least one slash.
 	slash := strings.LastIndex(path, "/")
@@ -1452,12 +1596,10 @@ func (c *Conn) ExistsContext(ctx context.Context, path string) (bool, *Stat, err
 	if !ok {
 		return false, nil, err
 	}
-	exists := true
 	if errors.Is(err, ErrNoNode) {
-		exists = false
-		err = nil
+		return false, &res.Stat, nil
 	}
-	return exists, &res.Stat, err
+	return err == nil, &res.Stat, err
 }
 
 // ExistsW tells the existence of a znode and sets a watch.
@@ -1572,9 +1714,19 @@ func (c *Conn) MultiContext(ctx context.Context, ops ...any) ([]MultiResponse, e
 	}
 	for _, op := range ops {
 		var opCode int32
-		switch op.(type) {
+		switch op := op.(type) {
 		case *CreateRequest:
-			opCode = opCreate
+			if op == nil {
+				return nil, errors.New("zk: nil operation")
+			}
+			createMode, err := parseCreateMode(op.Flags)
+			if err != nil {
+				return nil, err
+			}
+			if createMode.isTTL {
+				return nil, fmt.Errorf("Multi can't create nodes with a TTL: %w", ErrInvalidFlags)
+			}
+			opCode = createOpCode(createMode)
 		case *SetDataRequest:
 			opCode = opSetData
 		case *DeleteRequest:

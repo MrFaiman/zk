@@ -2,10 +2,13 @@ package zk
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -124,9 +127,10 @@ func TestRecoverFromLostData(t *testing.T) {
 				}
 			}
 			if keepSession {
-				// Relative to 0, every data watch would fire right away.
-				if len(server.setWatches) != 1 || server.setWatches[0].RelativeZxid != 1 {
-					t.Errorf("watches not restored relative to the last zxid: %+v", server.setWatches)
+				// The server would regard watches as up to date if they were
+				// relative to a zxid that it has not reached yet.
+				if len(server.setWatches) != 1 || server.setWatches[0].RelativeZxid != 0 {
+					t.Errorf("watches not restored relative to 0: %+v", server.setWatches)
 				}
 			} else if ev := <-watch; !errors.Is(ev.Err, ErrSessionExpired) {
 				t.Errorf("got watch event %+v, want %v", ev, ErrSessionExpired)
@@ -264,4 +268,141 @@ func TestHandshakeTimeout(t *testing.T) {
 			t.Errorf("handshakeTimeout(%v) = %v, want %v", recv, got, want)
 		}
 	}
+}
+
+// resetConn reports a reset connection where the server only closed it.
+type resetConn struct{ net.Conn }
+
+func (c resetConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if errors.Is(err, io.EOF) {
+		err = &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+	}
+	return n, err
+}
+
+// It must not matter how exactly the server's refusal reaches the client.
+func TestRecoverFromLostDataAfterReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := &refusingEnsemble{}
+		dial := fakeDialer(server.handle)
+		c, _ := connectFake(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
+			conn, err := dial(network, addr, timeout)
+			return resetConn{conn}, err
+		})
+		getEventually(t, c)
+		_, _, watch, err := c.GetW("/x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(12 * time.Second) // more than the session timeout
+		getEventually(t, c)
+		if ev := <-watch; !errors.Is(ev.Err, ErrSessionExpired) {
+			t.Errorf("got watch event %+v, want %v", ev, ErrSessionExpired)
+		}
+	})
+}
+
+func TestIsHangup(t *testing.T) {
+	for _, tt := range []struct {
+		err  error
+		want bool
+	}{
+		{io.EOF, true},
+		{io.ErrUnexpectedEOF, true},
+		{&net.OpError{Err: syscall.ECONNRESET}, true},
+		{&net.OpError{Err: os.ErrDeadlineExceeded}, false},
+		{ErrSessionExpired, false},
+		{ErrShortBuffer, false},
+	} {
+		if got := isHangup(tt.err); got != tt.want {
+			t.Errorf("isHangup(%v) = %v, want %v", tt.err, got, tt.want)
+		}
+	}
+}
+
+// watchServer is a fake server that drops the first connection on a getACL
+// request and records which watches are restored later.
+type watchServer struct {
+	code ErrCode // the response to setWatches
+
+	mu       sync.Mutex
+	restored []string
+}
+
+func (s *watchServer) handle(c fakeConn) {
+	if c.handshake() != nil {
+		return
+	}
+	for {
+		hdr, body, err := c.readRequest()
+		if err != nil || (hdr.Opcode == opGetAcl && c.n == 1) {
+			return
+		}
+		code := ErrCode(errOk)
+		switch hdr.Opcode {
+		case opSetWatches:
+			var sw setWatchesRequest
+			if _, err := decodePacket(body, &sw); err != nil {
+				return
+			}
+			s.mu.Lock()
+			s.restored = append(s.restored, sw.DataWatches...)
+			s.mu.Unlock()
+			code = s.code
+		}
+		if c.reply(hdr.Xid, code, &getDataResponse{Data: []byte("ok")}) != nil {
+			return
+		}
+	}
+}
+
+// reconnectWithWatches sets n data watches and then loses the connection once.
+func (s *watchServer) reconnectWithWatches(t *testing.T, n int, options ...func(*Conn)) []<-chan Event {
+	t.Helper()
+	c, _ := connectFake(t, fakeDialer(s.handle), options...)
+	var watches []<-chan Event
+	for i := range n {
+		_, _, watch, err := c.GetW(fmt.Sprintf("/%060d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		watches = append(watches, watch)
+	}
+	c.GetACL("/")
+	time.Sleep(5 * time.Second)
+	getEventually(t, c)
+	return watches
+}
+
+// All watches used to be lost if they didn't fit into the send buffer at once.
+func TestRestoreWatchesWithSmallBuffer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var server watchServer
+		watches := server.reconnectWithWatches(t, 100, WithMaxConnBufferSize(1024))
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		if len(server.restored) != len(watches) {
+			t.Errorf("%d of %d watches restored", len(server.restored), len(watches))
+		}
+	})
+}
+
+// Owners of watches that can't be restored must hear about it.
+func TestRestoreWatchesFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := watchServer{code: errNoAuth}
+		// Several requests, to see that the first failure isn't the end.
+		watches := server.reconnectWithWatches(t, 20, WithMaxConnBufferSize(512))
+		for i, watch := range watches {
+			select {
+			case ev := <-watch:
+				if ev.Type != EventNotWatching || !errors.Is(ev.Err, ErrNoAuth) {
+					t.Errorf("watch %d: unexpected event %+v", i, ev)
+				}
+			default:
+				t.Errorf("watch %d: not told", i)
+			}
+		}
+	})
 }

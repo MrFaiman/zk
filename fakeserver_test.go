@@ -63,11 +63,15 @@ func (c fakeConn) writeFrame(payload []byte) error {
 }
 
 func (c fakeConn) handshake() error {
+	return c.handshakeWith(&connectResponse{TimeOut: 10000, SessionID: 1, Passwd: emptyPassword})
+}
+
+func (c fakeConn) handshakeWith(res *connectResponse) error {
 	if _, err := c.readFrame(); err != nil {
 		return err
 	}
 	buf := make([]byte, 256)
-	n, err := encodePacket(buf, &connectResponse{TimeOut: 10000, SessionID: 1, Passwd: emptyPassword})
+	n, err := encodePacket(buf, res)
 	if err != nil {
 		return err
 	}

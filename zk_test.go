@@ -1349,3 +1349,73 @@ func (l *testLogger) Reset() []string {
 	l.events = nil
 	return ret
 }
+
+// The client used to report an error although the server had committed this.
+func TestIntegration_MultiContainer(t *testing.T) {
+	ts, err := StartTestCluster(t, 1, nil, logWriter{t: t, p: "[ZKERR] "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Stop()
+	zk, _, err := ts.ConnectAll()
+	if err != nil {
+		t.Fatalf("Connect returned error: %+v", err)
+	}
+	defer zk.Close()
+
+	acl := WorldACL(PermAll)
+	res, err := zk.Multi(
+		&CreateRequest{Path: "/multi-plain", Acl: acl},
+		&CreateRequest{Path: "/multi-container", Acl: acl, Flags: FlagContainer},
+		&SetDataRequest{Path: "/multi-container", Data: []byte("x"), Version: 0},
+	)
+	if err != nil {
+		t.Fatalf("Multi returned error: %v", err)
+	}
+	if len(res) != 3 || res[0].String != "/multi-plain" || res[1].String != "/multi-container" || res[2].Stat.Version != 1 {
+		t.Errorf("unexpected results: %+v", res)
+	}
+}
+
+// The stat of a container looks like that of any other node, so check the request.
+func TestMultiCreateOpcodes(t *testing.T) {
+	got := make(chan []int32, 1)
+	c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+		if c.handshake() != nil {
+			return
+		}
+		_, body, err := c.readRequest()
+		if err != nil {
+			return
+		}
+		var req multiRequest
+		if _, err := decodePacket(body, &req); err != nil {
+			t.Error(err)
+		}
+		var ops []int32
+		for _, op := range req.Ops {
+			ops = append(ops, op.Header.Type)
+		}
+		got <- ops
+	}))
+	c.Multi(
+		&CreateRequest{Path: "/a"},
+		&CreateRequest{Path: "/b", Flags: FlagEphemeralSequential},
+		&CreateRequest{Path: "/c", Flags: FlagContainer},
+	)
+	if ops, want := <-got, []int32{opCreate, opCreate, opCreateContainer}; !reflect.DeepEqual(ops, want) {
+		t.Errorf("sent opcodes %v, want %v", ops, want)
+	}
+}
+
+func TestMultiInvalidCreate(t *testing.T) {
+	c, _ := connectFake(t, fakeDialer(fakeConn.serve))
+	for _, flags := range []int32{FlagTTL, FlagPersistentSequentialWithTTL} {
+		if _, err := c.Multi(&CreateRequest{Path: "/ttl", Flags: flags}); !errors.Is(err, ErrInvalidFlags) {
+			t.Errorf("flags %d: got %v, want %v", flags, err, ErrInvalidFlags)
+		}
+	}
+	if _, err := c.Multi((*CreateRequest)(nil)); err == nil {
+		t.Error("accepted a nil request")
+	}
+}

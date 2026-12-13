@@ -394,6 +394,10 @@ func (r *multiResponse) Decode(buf []byte) (int, error) {
 			w = reflect.ValueOf(&res.Err)
 		case opCreate:
 			w = reflect.ValueOf(&res.String)
+		case opCreate2, opCreateContainer, opCreateTTL:
+			// Servers answer with opCreate2 for all of these.
+			res.Stat = new(Stat)
+			w = reflect.ValueOf(&create2Response{&res.String, res.Stat})
 		case opSetData:
 			res.Stat = new(Stat)
 			w = reflect.ValueOf(res.Stat)
@@ -413,6 +417,12 @@ func (r *multiResponse) Decode(buf []byte) (int, error) {
 		}
 	}
 	return total, multiErr
+}
+
+// create2Response points to where its two parts belong.
+type create2Response struct {
+	Path *string
+	Stat *Stat
 }
 
 type watcherEvent struct {
@@ -476,8 +486,8 @@ func decodePacketValue(buf []byte, v reflect.Value) (int, error) {
 		} else if de, ok := v.Interface().(decoder); ok {
 			return de.Decode(buf)
 		} else {
-			for _, field := range v.Fields() {
-				n2, err := decodePacketValue(buf[n:], field)
+			for i := range v.NumField() {
+				n2, err := decodePacketValue(buf[n:], v.Field(i))
 				n += n2
 				if err != nil {
 					return n, err
@@ -569,8 +579,8 @@ func encodePacketValue(buf []byte, v reflect.Value) (int, error) {
 		} else if en, ok := v.Interface().(encoder); ok {
 			return en.Encode(buf)
 		} else {
-			for _, field := range v.Fields() {
-				n2, err := encodePacketValue(buf[n:], field)
+			for i := range v.NumField() {
+				n2, err := encodePacketValue(buf[n:], v.Field(i))
 				n += n2
 				if err != nil {
 					return n, err

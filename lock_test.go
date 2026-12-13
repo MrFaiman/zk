@@ -219,3 +219,129 @@ func TestIntegration_LockForeignChildren(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Losing the lock node used to leave the instance locked forever.
+func TestIntegration_UnlockAfterNodeIsGone(t *testing.T) {
+	ts, err := StartTestCluster(t, 1, nil, logWriter{t: t, p: "[ZKERR] "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Stop()
+	zk, _, err := ts.ConnectAll()
+	if err != nil {
+		t.Fatalf("Connect returned error: %+v", err)
+	}
+	defer zk.Close()
+
+	l := NewLock(zk, "/test-lost", WorldACL(PermAll))
+	if err := l.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zk.Delete(l.lockPath, -1); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Unlock(); !errors.Is(err, ErrNoNode) {
+		t.Errorf("Unlock returned %v, want %v", err, ErrNoNode)
+	}
+	if err := l.Unlock(); !errors.Is(err, ErrNotLocked) {
+		t.Errorf("second Unlock returned %v, want %v", err, ErrNotLocked)
+	}
+	if err := l.Lock(); err != nil {
+		t.Errorf("can't lock again: %v", err)
+	}
+	if err := l.Unlock(); err != nil {
+		t.Error(err)
+	}
+}
+
+// Other failures leave it open whether the node is gone, so Unlock can be retried.
+func TestUnlockRetry(t *testing.T) {
+	codes := []ErrCode{errNoAuth, errOk}
+	c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+		if c.handshake() != nil {
+			return
+		}
+		for _, code := range codes {
+			hdr, _, err := c.readRequest()
+			if err != nil || c.reply(hdr.Xid, code, nil) != nil {
+				return
+			}
+		}
+		c.answer()
+	}))
+	l := NewLock(c, "/lock", nil)
+	l.lockPath = "/lock/lock-0000000001"
+	if err := l.Unlock(); !errors.Is(err, ErrNoAuth) {
+		t.Fatalf("Unlock returned %v, want %v", err, ErrNoAuth)
+	}
+	if err := l.Unlock(); err != nil {
+		t.Errorf("retry failed: %v", err)
+	}
+}
+
+// Every attempt that timed out used to leave a watch behind.
+func TestIntegration_AbandonedLockWatches(t *testing.T) {
+	ts, err := StartTestCluster(t, 1, nil, logWriter{t: t, p: "[ZKERR] "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ts.Stop()
+	zk, _, err := ts.ConnectAll()
+	if err != nil {
+		t.Fatalf("Connect returned error: %+v", err)
+	}
+	defer zk.Close()
+
+	acl := WorldACL(PermAll)
+	holder := NewLock(zk, "/test-abandoned", acl)
+	if err := holder.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		err := NewLock(zk, "/test-abandoned", acl).LockContext(ctx)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got error %v, want %v", err, context.DeadlineExceeded)
+		}
+	}
+	zk.watchersLock.Lock()
+	n := len(zk.watchers)
+	zk.watchersLock.Unlock()
+	if n != 0 {
+		t.Errorf("watches on %d nodes left", n)
+	}
+
+	// The watch on the server is shared, so others must still get its event.
+	locked := make(chan error, 1)
+	go func() { locked <- NewLock(zk, "/test-abandoned", acl).Lock() }()
+	time.Sleep(200 * time.Millisecond)
+	if err := holder.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-locked:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the next in line didn't get the lock")
+	}
+}
+
+func TestRemoveWatcher(t *testing.T) {
+	c := &Conn{watchers: make(map[watchPathType][]chan Event)}
+	a := c.addWatcher("/x", watchTypeData)
+	b := c.addWatcher("/x", watchTypeData)
+	c.removeWatcher("/x", watchTypeData, a)
+	c.removeWatcher("/x", watchTypeData, a) // no effect
+	c.notifyWatches(Event{Type: EventNodeDeleted, Path: "/x"})
+	if _, ok := <-b; !ok {
+		t.Error("the other watcher was not notified")
+	}
+	select {
+	case ev, ok := <-a:
+		t.Errorf("removed watcher got %+v, %v", ev, ok)
+	default:
+	}
+}

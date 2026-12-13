@@ -230,11 +230,11 @@ func TestIntegration_FlakyNetwork(t *testing.T) {
 		}
 		return err
 	}
-	// eventually retries f until it succeeds.
-	eventually := func(name string, f func(ctx context.Context) error) bool {
+	// retry calls f until it succeeds.
+	retry := func(name string, f func() error) bool {
 		start := time.Now()
 		for {
-			err := op(name, f)
+			err := f()
 			if err == nil {
 				return true
 			}
@@ -244,6 +244,11 @@ func TestIntegration_FlakyNetwork(t *testing.T) {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
+	}
+
+	// eventually is like retry, with a timeout for each attempt.
+	eventually := func(name string, f func(ctx context.Context) error) bool {
+		return retry(name, func() error { return op(name, f) })
 	}
 
 	stop := time.Now().Add(duration)
@@ -276,7 +281,9 @@ func TestIntegration_FlakyNetwork(t *testing.T) {
 				}
 				time.Sleep(5 * time.Millisecond)
 				lockHolders.Add(-1)
-				eventually("Unlock", func(context.Context) error {
+				// Unlock takes no context. If the connection has gone silent, it
+				// only returns once the client notices that.
+				retry("Unlock", func() error {
 					if err := lock.Unlock(); !errors.Is(err, ErrNoNode) {
 						return err
 					}

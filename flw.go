@@ -21,11 +21,12 @@ var (
 		`^Received: (\d+).*\n^Sent: (\d+).*\n^Connections: (\d+).*\n^Outstanding: (\d+).*\n` +
 		`^Zxid: (0x[A-Za-z0-9]+).*\n^Mode: (\w+).*\n^Node count: (\d+))`)
 
-	// one line of the 'cons' output
+	// one line of the 'cons' output. What follows the counters is missing for
+	// connections without a session, like the one that asks for this output.
 	consRegexp = regexp.MustCompile(
-		`^ /((?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?):(?:\d+))\[\d+\]` +
-			`\(queued=(\d+),recved=(\d+),sent=(\d+),sid=(0x[A-Za-z0-9]+),lop=(\w+),est=(\d+),to=(\d+),` +
-			`lcxid=(0x[A-Za-z0-9]+),lzxid=(0x[A-Za-z0-9]+),lresp=(\d+),llat=(\d+),minlat=(\d+),avglat=(\d+),maxlat=(\d+)\)`)
+		`^ [^/]*/(\S+:\d+)\[\d+\]\(queued=(\d+),recved=(\d+),sent=(\d+)` +
+			`(?:,sid=(0x[A-Za-z0-9]+),lop=(\w+),est=(\d+),to=(\d+),` +
+			`lcxid=(0x[A-Za-z0-9]+),lzxid=(0x[A-Za-z0-9]+),lresp=(\d+),llat=(\d+),minlat=(\d+),avglat=(\d+),maxlat=(\d+))?\)`)
 
 	errNoMatch = errors.New("unable to parse fields from zookeeper response (no regex matches)")
 )
@@ -156,7 +157,10 @@ func FLWRuok(servers []string, timeout time.Duration) []bool {
 }
 
 // FLWCons is a FourLetterWord helper function. In particular, this function
-// pulls the ruok output from each server.
+// pulls the cons output from each server.
+//
+// The result includes connections without a session, such as the one that is used
+// for this request. Only Addr, Queued, Received and Sent are set for those.
 //
 // As with FLWSrvr, the boolean value indicates whether one of the requests had
 // an issue. The Clients struct has an Error value that can be checked.
@@ -177,6 +181,7 @@ func FLWCons(servers []string, timeout time.Duration) ([]*ServerClients, bool) {
 		scan := bufio.NewScanner(bytes.NewReader(response))
 
 		var clients []*ServerClient
+		var parseErr error
 
 		for scan.Scan() {
 			line := scan.Bytes()
@@ -188,7 +193,7 @@ func FLWCons(servers []string, timeout time.Duration) ([]*ServerClients, bool) {
 			m := consRegexp.FindAllStringSubmatch(string(line), -1)
 
 			if m == nil {
-				sc[i] = &ServerClients{Error: errNoMatch}
+				parseErr = errNoMatch
 				imOk = false
 				continue
 			}
@@ -198,6 +203,17 @@ func FLWCons(servers []string, timeout time.Duration) ([]*ServerClients, bool) {
 			queued, _ := strconv.ParseInt(match[1], 0, 64)
 			recvd, _ := strconv.ParseInt(match[2], 0, 64)
 			sent, _ := strconv.ParseInt(match[3], 0, 64)
+
+			if match[4] == "" {
+				clients = append(clients, &ServerClient{
+					Queued:   queued,
+					Received: recvd,
+					Sent:     sent,
+					Addr:     match[0],
+				})
+				continue
+			}
+
 			sid, _ := strconv.ParseInt(match[4], 0, 64)
 			est, _ := strconv.ParseInt(match[6], 0, 64)
 			timeout, _ := strconv.ParseInt(match[7], 0, 32)
@@ -228,7 +244,7 @@ func FLWCons(servers []string, timeout time.Duration) ([]*ServerClients, bool) {
 			})
 		}
 
-		sc[i] = &ServerClients{Clients: clients}
+		sc[i] = &ServerClients{Clients: clients, Error: parseErr}
 	}
 
 	return sc, imOk
