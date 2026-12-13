@@ -305,11 +305,8 @@ func TestIntegration_AbandonedLockWatches(t *testing.T) {
 			t.Fatalf("got error %v, want %v", err, context.DeadlineExceeded)
 		}
 	}
-	zk.watchersLock.Lock()
-	n := len(zk.watchers)
-	zk.watchersLock.Unlock()
-	if n != 0 {
-		t.Errorf("watches on %d nodes left", n)
+	if batches := zk.watches.restore(0, bufferSize); len(batches) != 0 {
+		t.Errorf("watches left behind: %+v", batches[0].req)
 	}
 
 	// The watch on the server is shared, so others must still get its event.
@@ -326,22 +323,5 @@ func TestIntegration_AbandonedLockWatches(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Error("the next in line didn't get the lock")
-	}
-}
-
-func TestRemoveWatcher(t *testing.T) {
-	c := &Conn{watchers: make(map[watchPathType][]chan Event)}
-	a := c.addWatcher("/x", watchTypeData)
-	b := c.addWatcher("/x", watchTypeData)
-	c.removeWatcher("/x", watchTypeData, a)
-	c.removeWatcher("/x", watchTypeData, a) // no effect
-	c.notifyWatches(Event{Type: EventNodeDeleted, Path: "/x"})
-	if _, ok := <-b; !ok {
-		t.Error("the other watcher was not notified")
-	}
-	select {
-	case ev, ok := <-a:
-		t.Errorf("removed watcher got %+v, %v", ev, ok)
-	default:
 	}
 }

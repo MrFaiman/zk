@@ -53,19 +53,6 @@ const (
 	protectedPrefix   = "_c_"
 )
 
-type watchType int
-
-const (
-	watchTypeData watchType = iota
-	watchTypeExist
-	watchTypeChild
-)
-
-type watchPathType struct {
-	path  string
-	wType watchType
-}
-
 // Dialer is a function to be used to establish a connection to a single host.
 type Dialer func(network, address string, timeout time.Duration) (net.Conn, error)
 
@@ -114,13 +101,10 @@ type Conn struct {
 	sendChan     chan *request
 	requests     map[int32]*request // Xid -> pending request
 	requestsLock sync.Mutex
-	watchers     map[watchPathType][]chan Event
-	watchersLock sync.Mutex
+	watches      *watches
 
 	// Debug (used by unit tests)
-	reconnectLatch   chan struct{}
-	setWatchLimit    int
-	setWatchCallback func([]*setWatchesRequest)
+	reconnectLatch chan struct{}
 
 	// Debug (for recurring re-auth hang)
 	debugCloseRecvLoop bool
@@ -268,13 +252,13 @@ func ConnectContext(ctx context.Context, servers []string, sessionTimeout time.D
 		connectTimeout: 1 * time.Second,
 		sendChan:       make(chan *request, sendChanSize),
 		requests:       make(map[int32]*request),
-		watchers:       make(map[watchPathType][]chan Event),
 		passwd:         emptyPassword,
 		logInfo:        true, // default is true for backwards compatibility
 		buf:            make([]byte, bufferSize),
 		resendZkAuthFn: resendZkAuth,
 	}
 
+	conn.watches = newWatches(conn.sendEvent)
 	conn.state.Store(int32(StateDisconnected))
 	conn.SetLogger(DefaultLogger)
 
@@ -310,7 +294,7 @@ func ConnectContext(ctx context.Context, servers []string, sessionTimeout time.D
 		defer stop()
 		conn.loop(loopCtx)
 		conn.flushRequests(ErrClosing)
-		conn.invalidateWatches(ErrClosing)
+		conn.watches.endAll(ErrClosing)
 		close(conn.eventChan)
 	}()
 	return conn, ec, nil
@@ -611,7 +595,7 @@ func (c *Conn) runConnection(ctx context.Context) error {
 	if err := c.authenticate(); err != nil {
 		c.logf("authentication failed: %s", err)
 		if errors.Is(err, ErrSessionExpired) {
-			c.invalidateWatches(err)
+			c.watches.endAll(err)
 		} else if !c.withholdZxid && c.refusedZxid(err) {
 			c.logf("no server accepted the session for longer than its timeout, retrying without the last seen zxid")
 			c.withholdZxid = true
@@ -639,7 +623,11 @@ func (c *Conn) runConnection(ctx context.Context) error {
 
 	// Watches have to be restored relative to what was seen on the previous
 	// connection, so build the requests before the receive loop moves lastZxid.
-	setWatches := c.setWatchesRequests()
+	//
+	// By default servers reject packets of more than 1 MB, but that is configurable.
+	// Like the Java client, stay well below. The length of a packet isn't part of
+	// the limit, but goes into the buffer as well.
+	setWatches := c.watches.restore(c.lastZxid.Load(), min(128*1024, len(c.buf)-4))
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -741,149 +729,6 @@ func (c *Conn) takeRequest(xid int32) (*request, bool) {
 	return req, ok
 }
 
-// Send event to all interested watchers
-func (c *Conn) notifyWatches(ev Event) {
-	var wTypes []watchType
-	switch ev.Type {
-	case EventNodeCreated:
-		wTypes = []watchType{watchTypeExist}
-	case EventNodeDataChanged:
-		wTypes = []watchType{watchTypeExist, watchTypeData}
-	case EventNodeChildrenChanged:
-		wTypes = []watchType{watchTypeChild}
-	case EventNodeDeleted:
-		wTypes = []watchType{watchTypeExist, watchTypeData, watchTypeChild}
-	}
-
-	var notify []chan Event
-	c.watchersLock.Lock()
-	for _, t := range wTypes {
-		wpt := watchPathType{ev.Path, t}
-		notify = append(notify, c.watchers[wpt]...)
-		delete(c.watchers, wpt)
-	}
-	c.watchersLock.Unlock()
-
-	for _, ch := range notify {
-		ch <- ev
-		close(ch)
-	}
-}
-
-// Send error to all watchers and clear watchers map
-func (c *Conn) invalidateWatches(err error) {
-	// sendEvent runs user code, which must not happen with the lock held.
-	c.watchersLock.Lock()
-	invalidated := c.watchers
-	c.watchers = make(map[watchPathType][]chan Event)
-	c.watchersLock.Unlock()
-
-	c.notifyNotWatching(invalidated, err)
-}
-
-// invalidateWatchesIn is like invalidateWatches for the watches in req only.
-func (c *Conn) invalidateWatchesIn(req *setWatchesRequest, err error) {
-	invalidated := make(map[watchPathType][]chan Event)
-	c.watchersLock.Lock()
-	for wType, paths := range map[watchType][]string{
-		watchTypeData:  req.DataWatches,
-		watchTypeExist: req.ExistWatches,
-		watchTypeChild: req.ChildWatches,
-	} {
-		for _, path := range paths {
-			wpt := watchPathType{path, wType}
-			if watchers, ok := c.watchers[wpt]; ok {
-				invalidated[wpt] = watchers
-				delete(c.watchers, wpt)
-			}
-		}
-	}
-	c.watchersLock.Unlock()
-
-	c.notifyNotWatching(invalidated, err)
-}
-
-// notifyNotWatching tells the owners of watches, which are not in c.watchers
-// anymore, that there won't be another event.
-func (c *Conn) notifyNotWatching(invalidated map[watchPathType][]chan Event, err error) {
-	for pathType, watchers := range invalidated {
-		ev := Event{Type: EventNotWatching, State: StateDisconnected, Path: pathType.path, Err: err}
-		c.sendEvent(ev) // also publish globally
-		for _, ch := range watchers {
-			ch <- ev
-			close(ch)
-		}
-	}
-}
-
-// setWatchesOverhead is the size of a packet with a setWatchesRequest without any
-// paths: the header, the zxid and the lengths of three lists.
-const setWatchesOverhead = 8 + 8 + 3*4
-
-// setWatchesRequests returns the requests that restore all current watches.
-func (c *Conn) setWatchesRequests() []*setWatchesRequest {
-	c.watchersLock.Lock()
-	defer c.watchersLock.Unlock()
-
-	if len(c.watchers) == 0 {
-		return nil
-	}
-
-	// NB: A ZK server, by default, rejects packets >1mb. So, if we have too
-	// many watches to reset, we need to break this up into multiple packets
-	// to avoid hitting that limit. Mirroring the Java client behavior: we are
-	// conservative in that we limit requests to 128kb (since server limit is
-	// is actually configurable and could conceivably be configured smaller
-	// than default of 1mb).
-	limit := min(128*1024, len(c.buf)-4) // the length of the packet comes on top
-	if c.setWatchLimit > 0 {
-		limit = c.setWatchLimit
-	}
-
-	var reqs []*setWatchesRequest
-	var req *setWatchesRequest
-	var sizeSoFar int
-
-	lastZxid := c.lastZxid.Load()
-	for pathType, watchers := range c.watchers {
-		if len(watchers) == 0 {
-			continue
-		}
-		addlLen := 4 + len(pathType.path)
-		if req == nil || sizeSoFar+addlLen > limit {
-			if req != nil {
-				// add to set of requests that we'll send
-				reqs = append(reqs, req)
-			}
-			sizeSoFar = setWatchesOverhead // fixed overhead of a set-watches packet
-			req = &setWatchesRequest{
-				RelativeZxid: lastZxid,
-				DataWatches:  make([]string, 0),
-				ExistWatches: make([]string, 0),
-				ChildWatches: make([]string, 0),
-			}
-		}
-		sizeSoFar += addlLen
-		switch pathType.wType {
-		case watchTypeData:
-			req.DataWatches = append(req.DataWatches, pathType.path)
-		case watchTypeExist:
-			req.ExistWatches = append(req.ExistWatches, pathType.path)
-		case watchTypeChild:
-			req.ChildWatches = append(req.ChildWatches, pathType.path)
-		}
-	}
-	if req != nil { // don't forget any trailing packet we were building
-		reqs = append(reqs, req)
-	}
-
-	if c.setWatchCallback != nil && len(reqs) > 0 {
-		c.setWatchCallback(reqs)
-	}
-
-	return reqs
-}
-
 // isConnectionLoss reports whether a request failed with err because there is no
 // connection, rather than because of the request itself.
 func isConnectionLoss(err error) bool {
@@ -895,13 +740,13 @@ func isConnectionLoss(err error) bool {
 	return false
 }
 
-func (c *Conn) sendSetWatches(ctx context.Context, reqs []*setWatchesRequest) {
+func (c *Conn) sendSetWatches(ctx context.Context, batches []*watchBatch) {
 	// TODO: Pipeline these so queue all of them up before waiting on any
 	// response. That will require some investigation to make sure there
 	// aren't failure modes where a blocking write to the channel of requests
 	// could hang indefinitely and cause this goroutine to leak...
-	for _, req := range reqs {
-		_, err := c.request(ctx, opSetWatches, req, &setWatchesResponse{}, nil)
+	for _, batch := range batches {
+		_, err := c.request(ctx, opSetWatches, batch.req, &setWatchesResponse{}, nil)
 		if err == nil {
 			continue
 		}
@@ -910,7 +755,7 @@ func (c *Conn) sendSetWatches(ctx context.Context, reqs []*setWatchesRequest) {
 			return // they are restored on the next connection
 		}
 		// Trying again won't help, so don't let the owners wait forever.
-		c.invalidateWatchesIn(req, err)
+		c.watches.end(batch, err)
 	}
 }
 
@@ -1130,7 +975,7 @@ func (c *Conn) recvLoop(conn net.Conn) error {
 				Err:   nil,
 			}
 			c.sendEvent(ev)
-			c.notifyWatches(ev)
+			c.watches.deliver(ev)
 		case res.Xid == -2:
 			// Ping response. Ignore.
 		case res.Xid < 0:
@@ -1166,32 +1011,6 @@ func (c *Conn) recvLoop(conn net.Conn) error {
 
 func (c *Conn) nextXid() int32 {
 	return int32(c.xid.Add(1) & 0x7fffffff)
-}
-
-func (c *Conn) addWatcher(path string, watchType watchType) <-chan Event {
-	c.watchersLock.Lock()
-	defer c.watchersLock.Unlock()
-
-	ch := make(chan Event, 1)
-	wpt := watchPathType{path, watchType}
-	c.watchers[wpt] = append(c.watchers[wpt], ch)
-	return ch
-}
-
-// removeWatcher forgets about a channel returned by addWatcher, so that it can be
-// garbage collected and isn't restored after reconnecting. The server isn't told;
-// it has no more than one watch per path anyway.
-func (c *Conn) removeWatcher(path string, watchType watchType, ch <-chan Event) {
-	c.watchersLock.Lock()
-	defer c.watchersLock.Unlock()
-
-	wpt := watchPathType{path, watchType}
-	watchers := slices.DeleteFunc(c.watchers[wpt], func(w chan Event) bool { return w == ch })
-	if len(watchers) == 0 {
-		delete(c.watchers, wpt)
-	} else {
-		c.watchers[wpt] = watchers
-	}
 }
 
 // request sends a request and waits for its outcome. It gives up when ctx is
@@ -1307,7 +1126,7 @@ func (c *Conn) ChildrenWContext(ctx context.Context, path string) ([]string, *St
 	res := &getChildren2Response{}
 	_, err := c.request(ctx, opGetChildren2, &getChildren2Request{Path: path, Watch: true}, res, func(req *request, res *responseHeader, err error) {
 		if err == nil {
-			ech = c.addWatcher(path, watchTypeChild)
+			ech = c.watches.add(path, watchTypeChild)
 		}
 	})
 	if err != nil {
@@ -1350,7 +1169,7 @@ func (c *Conn) GetWContext(ctx context.Context, path string) ([]byte, *Stat, <-c
 	res := &getDataResponse{}
 	_, err := c.request(ctx, opGetData, &getDataRequest{Path: path, Watch: true}, res, func(req *request, res *responseHeader, err error) {
 		if err == nil {
-			ech = c.addWatcher(path, watchTypeData)
+			ech = c.watches.add(path, watchTypeData)
 		}
 	})
 	if err != nil {
@@ -1617,9 +1436,9 @@ func (c *Conn) ExistsWContext(ctx context.Context, path string) (bool, *Stat, <-
 	res := &existsResponse{}
 	_, err := c.request(ctx, opExists, &existsRequest{Path: path, Watch: true}, res, func(req *request, res *responseHeader, err error) {
 		if err == nil {
-			ech = c.addWatcher(path, watchTypeData)
+			ech = c.watches.add(path, watchTypeData)
 		} else if errors.Is(err, ErrNoNode) {
-			ech = c.addWatcher(path, watchTypeExist)
+			ech = c.watches.add(path, watchTypeExist)
 		}
 	})
 	exists := true

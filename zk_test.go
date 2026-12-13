@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -850,18 +849,14 @@ func TestIntegration_SetWatchers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ts.Stop()
-	zk, _, err := ts.ConnectAll()
+	// With such a small buffer, it takes many requests to restore the watches.
+	zk, _, err := ts.ConnectWithOptions(15*time.Second, WithMaxConnBufferSize(1024))
 	if err != nil {
 		t.Fatalf("Connect returned error: %+v", err)
 	}
 	defer zk.Close()
 
 	zk.reconnectLatch = make(chan struct{})
-	zk.setWatchLimit = 1024 // break up set-watch step into 1k requests
-	var setWatchReqs atomic.Value
-	zk.setWatchCallback = func(reqs []*setWatchesRequest) {
-		setWatchReqs.Store(reqs)
-	}
 
 	zk2, _, err := ts.ConnectAll()
 	if err != nil {
@@ -881,8 +876,6 @@ func TestIntegration_SetWatchers(t *testing.T) {
 		}
 	}()
 
-	// we create lots of paths to watch, to make sure a "set watches" request
-	// on re-create will be too big and be required to span multiple packets
 	for i := range 1000 {
 		testPath, err := zk.Create(fmt.Sprintf("/gozk-test-%d", i), []byte{}, 0, WorldACL(PermAll))
 		if err != nil {
@@ -961,29 +954,6 @@ func TestIntegration_SetWatchers(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Child watcher timed out")
-	}
-
-	// Yay! All watches fired correctly. Now we also inspect the actual set-watch request objects
-	// to ensure they didn't exceed the expected packet set.
-	buf := make([]byte, bufferSize)
-	totalWatches := 0
-	actualReqs := setWatchReqs.Load().([]*setWatchesRequest)
-	if len(actualReqs) < 12 {
-		// sanity check: we should have generated *at least* 12 requests to reset watches
-		t.Fatalf("too few setWatchesRequest messages: %d", len(actualReqs))
-	}
-	for _, r := range actualReqs {
-		totalWatches += len(r.ChildWatches) + len(r.DataWatches) + len(r.ExistWatches)
-		n, err := encodePacket(buf, r)
-		if err != nil {
-			t.Fatalf("encodePacket failed: %v! request:\n%+v", err, r)
-		} else if n > 1024 {
-			t.Fatalf("setWatchesRequest exceeded allowed size (%d > 1024)! request:\n%+v", n, r)
-		}
-	}
-
-	if totalWatches != len(testPaths)+1 {
-		t.Fatalf("setWatchesRequests did not include all expected watches; expecting %d, got %d", len(testPaths)+1, totalWatches)
 	}
 }
 

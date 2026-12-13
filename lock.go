@@ -207,7 +207,7 @@ func (l *Lock) wait(ctx context.Context, seq int, block bool) error {
 			}
 		case <-ctx.Done():
 			// The node may stay for long, so don't let watches pile up.
-			l.c.removeWatcher(prevPath, watchTypeData, ch)
+			l.c.watches.forget(prevPath, ch)
 			return ctx.Err()
 		}
 	}
