@@ -26,7 +26,10 @@ Good to know:
 * After an outage longer than the session timeout during which every server refused the
   client, the client stops insisting on servers that are as recent as the last one it was
   connected to. That lets it recover if the ensemble lost its data. If the session did survive,
-  the client may briefly see older data, until the server it is connected to has caught up.
+  the client may briefly see older data, until the server it is connected to has caught up, and
+  watches may fire without a change.
+* A session that expires is replaced by a new one on the same `Conn`. All watches end with
+  `ErrSessionExpired` then, and locks and other ephemeral nodes are gone.
 * Host names are resolved again whenever all servers have been tried without success.
 
 Testing

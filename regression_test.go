@@ -341,3 +341,39 @@ func TestWriteFailureIsConnectionClosed(t *testing.T) {
 		t.Errorf("got a result without a response: %v, %v", children, stat)
 	}
 }
+
+func TestExistsFailure(t *testing.T) {
+	c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+		if c.handshake() != nil {
+			return
+		}
+		for {
+			hdr, _, err := c.readRequest()
+			if err != nil || c.reply(hdr.Xid, errNoAuth, nil) != nil {
+				return
+			}
+		}
+	}))
+	if exists, _, err := c.Exists("/x"); exists || !errors.Is(err, ErrNoAuth) {
+		t.Errorf("got %v, %v, want false, %v", exists, err, ErrNoAuth)
+	}
+}
+
+func TestAddAuthRemembersOnce(t *testing.T) {
+	c, _ := connectFake(t, fakeDialer(fakeConn.serve))
+	auth := []byte("user:password")
+	for range 3 {
+		if err := c.AddAuth("digest", auth); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clear(auth)
+	if err := c.AddAuth("digest", []byte("other:password")); err != nil {
+		t.Fatal(err)
+	}
+	c.credsMu.Lock()
+	defer c.credsMu.Unlock()
+	if len(c.creds) != 2 || string(c.creds[0].auth) != "user:password" {
+		t.Errorf("remembered %q", c.creds)
+	}
+}

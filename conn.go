@@ -14,6 +14,7 @@ Possible watcher events:
 */
 
 import (
+	"bytes"
 	"context"
 	crand "crypto/rand"
 	"encoding/binary"
@@ -217,6 +218,16 @@ func ConnectWithDialer(servers []string, sessionTimeout time.Duration, dialer Di
 // the session timeout it's possible to reestablish a connection to a different
 // server and keep the same session. This is means any ephemeral nodes and
 // watches are maintained.
+//
+// If the session expires, all watches end with an EventNotWatching event whose Err
+// is ErrSessionExpired, and the ephemeral nodes are gone. The connection goes on
+// with a new session; there is no need to connect again. While the client is merely
+// disconnected, watches stay silent. They are restored on the next connection and
+// report what has changed in the meantime.
+//
+// The returned channel gets all session and watch events. It only has room for a
+// few, and events are dropped while it is full. So either keep reading from it or
+// use WithEventCallback, which doesn't miss any.
 func Connect(servers []string, sessionTimeout time.Duration, options ...ConnOption) (*Conn, <-chan Event, error) {
 	return ConnectContext(context.Background(), servers, sessionTimeout, options...)
 }
@@ -1247,12 +1258,17 @@ func (c *Conn) AddAuthContext(ctx context.Context, scheme string, auth []byte) e
 	// only single password for given user with users being unique.
 	obj := authCreds{
 		scheme: scheme,
-		auth:   auth,
+		auth:   bytes.Clone(auth), // the caller may reuse it
 	}
 
 	c.credsMu.Lock()
-	c.creds = append(c.creds, obj)
-	c.credsMu.Unlock()
+	defer c.credsMu.Unlock()
+	known := slices.ContainsFunc(c.creds, func(cred authCreds) bool {
+		return cred.scheme == obj.scheme && bytes.Equal(cred.auth, obj.auth)
+	})
+	if !known {
+		c.creds = append(c.creds, obj)
+	}
 
 	return nil
 }
@@ -1580,12 +1596,10 @@ func (c *Conn) ExistsContext(ctx context.Context, path string) (bool, *Stat, err
 	if !ok {
 		return false, nil, err
 	}
-	exists := true
 	if errors.Is(err, ErrNoNode) {
-		exists = false
-		err = nil
+		return false, &res.Stat, nil
 	}
-	return exists, &res.Stat, err
+	return err == nil, &res.Stat, err
 }
 
 // ExistsW tells the existence of a znode and sets a watch.
