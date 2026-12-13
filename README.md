@@ -8,7 +8,7 @@ Native Go Zookeeper Client Library
 Requirements
 ------------
 
-Go 1.26 or later. The client is tested against ZooKeeper 3.8 and 3.9.
+Go 1.25 or later. The client is tested against ZooKeeper 3.8 and 3.9.
 
 Usage
 -----

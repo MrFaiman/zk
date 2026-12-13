@@ -659,8 +659,8 @@ func isHangup(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
-	opErr, ok := errors.AsType[*net.OpError](err)
-	return ok && !opErr.Timeout()
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && !opErr.Timeout()
 }
 
 func (c *Conn) flushUnsentRequests(err error) {

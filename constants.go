@@ -26,8 +26,8 @@ const (
 	opGetChildren2    = 12
 	opCheck           = 13
 	opMulti           = 14
-	opReconfig        = 16
 	opCreate2         = 15
+	opReconfig        = 16
 	opCreateContainer = 19
 	opCreateTTL       = 21
 	opClose           = -11

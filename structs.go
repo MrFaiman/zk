@@ -486,8 +486,8 @@ func decodePacketValue(buf []byte, v reflect.Value) (int, error) {
 		} else if de, ok := v.Interface().(decoder); ok {
 			return de.Decode(buf)
 		} else {
-			for _, field := range v.Fields() {
-				n2, err := decodePacketValue(buf[n:], field)
+			for i := range v.NumField() {
+				n2, err := decodePacketValue(buf[n:], v.Field(i))
 				n += n2
 				if err != nil {
 					return n, err
@@ -579,8 +579,8 @@ func encodePacketValue(buf []byte, v reflect.Value) (int, error) {
 		} else if en, ok := v.Interface().(encoder); ok {
 			return en.Encode(buf)
 		} else {
-			for _, field := range v.Fields() {
-				n2, err := encodePacketValue(buf[n:], field)
+			for i := range v.NumField() {
+				n2, err := encodePacketValue(buf[n:], v.Field(i))
 				n += n2
 				if err != nil {
 					return n, err
