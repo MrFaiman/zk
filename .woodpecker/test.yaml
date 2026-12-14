@@ -1,0 +1,29 @@
+# All tests with the race detector, including those against real ZooKeeper servers.
+# A mirror has no pull requests, so this runs for every branch.
+when:
+  - event: [push, manual]
+
+matrix:
+  ZK_VERSION: [3.8.8, 3.9.7]
+  GO_VERSION: ['1.25', '1.26', '1.27']
+
+steps:
+  # The tests start, kill and restart their own servers, so ZooKeeper and Java have
+  # to be in the same container as Go. Go ignores directories that start with a dot.
+  zookeeper:
+    image: docker.io/library/zookeeper:${ZK_VERSION}
+    commands:
+      - rm -rf .zookeeper && mkdir .zookeeper
+      - cp -r /apache-zookeeper-${ZK_VERSION}-bin .zookeeper/dist
+      - cp -r /opt/java/openjdk .zookeeper/java
+
+  test:
+    image: docker.io/library/golang:${GO_VERSION}
+    environment:
+      ZK_VERSION: ${ZK_VERSION}
+      ZOO_LOG_DIR: /tmp/zookeeper-logs
+    commands:
+      - export JAVA_HOME="$PWD/.zookeeper/java" ZOOKEEPER_BIN_PATH="$PWD/.zookeeper/dist/bin"
+      - export PATH="$JAVA_HOME/bin:$PATH"
+      - go vet ./...
+      - go test -timeout 900s -race ./...
