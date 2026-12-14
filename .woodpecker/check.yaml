@@ -1,0 +1,15 @@
+# Linters and the search for known vulnerabilities.
+# A mirror has no pull requests, so this runs for every branch.
+when:
+  - event: [push, manual]
+
+steps:
+  lint:
+    image: docker.io/golangci/golangci-lint:v2.16.0
+    commands:
+      - golangci-lint run
+
+  vulnerabilities:
+    image: docker.io/library/golang:1.27
+    commands:
+      - go run golang.org/x/vuln/cmd/govulncheck@latest ./...
