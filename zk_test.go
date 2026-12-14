@@ -396,7 +396,14 @@ func TestIntegration_IncrementalReconfig(t *testing.T) {
 
 	// add node a new 4th node
 	server := fmt.Sprintf("server.%d=%s:%d:%d;%d", testSrvConfig.ID, testSrvConfig.Host, testSrvConfig.PeerPort, testSrvConfig.LeaderElectionPort, cfg.ClientPort)
-	_, err = zk.IncrementalReconfig([]string{server}, nil, -1)
+	// While the cluster elects a new leader, no server accepts the client. It then
+	// gives up on requests that it hasn't sent yet, so it is safe to try again.
+	for start := time.Now(); ; time.Sleep(100 * time.Millisecond) {
+		_, err = zk.IncrementalReconfig([]string{server}, nil, -1)
+		if !errors.Is(err, ErrNoServer) || time.Since(start) > 10*time.Second {
+			break
+		}
+	}
 	if err != nil && err == ErrConnectionClosed {
 		t.Log("conneciton closed is fine since the cluster re-elects and we dont reconnect")
 	} else {
