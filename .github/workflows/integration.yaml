@@ -7,6 +7,9 @@ on:
     branches:
     - master
 
+permissions:
+  contents: read
+
 jobs:
   integration_test:
     name: integration_test
@@ -16,6 +19,9 @@ jobs:
         go-version: ['1.25', 'oldstable', 'stable']
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
       - name: Go ${{ matrix.go-version }} setup
         uses: actions/setup-go@v7
         with:
@@ -26,9 +32,6 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: 17
-
-      - name: Checkout code
-        uses: actions/checkout@v7
 
       - name: Test code
         run: make test ZK_VERSION=${{ matrix.zk-version }}

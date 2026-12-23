@@ -11,6 +11,8 @@ linters:
       # Part of the protocol, even if the client doesn't use it.
       - linters: [unused]
         path: ^structs\.go$
+formatters:
+  enable: [gofmt]
 issues:
   max-issues-per-linter: 0
   max-same-issues: 0

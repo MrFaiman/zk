@@ -3,8 +3,10 @@ package zk
 import (
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -424,5 +426,67 @@ func TestIntegration_FLWCons(t *testing.T) {
 	}
 	if !slices.ContainsFunc(res[0].Clients, func(c *ServerClient) bool { return c.SessionID == zk.SessionID() }) {
 		t.Errorf("session %#x is not among the clients", zk.SessionID())
+	}
+}
+
+// oddServer answers a single four letter word with out.
+func oddServer(t *testing.T, out string) []string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		io.ReadFull(conn, make([]byte, 4))
+		io.WriteString(conn, out)
+	}()
+	return []string{l.Addr().String()}
+}
+
+func TestFLWSrvrVariants(t *testing.T) {
+	const format = "Zookeeper version: 3.9.7-0cc8919035e246f6a6e3ebb4ef1df15c4243bce7, built on 2026-10-22 14:12 UTC\n%s" +
+		"Latency min/avg/max: 0/%s/3\nReceived: 1\nSent: 0\nConnections: 1\nOutstanding: 0\nZxid: 0x0\nMode: %s\nNode count: 5\n"
+	for _, tt := range []struct {
+		note, avg, mode string
+		want            float64
+	}{
+		{"", "0.25", "standalone", 0.25},
+		{"", "5.0E-4", "standalone", 0.0005}, // how Java prints small numbers
+		{"READ-ONLY mode; serving only read-only clients\n", "0.0", "read-only", 0},
+	} {
+		stats, ok := FLWSrvr(oddServer(t, fmt.Sprintf(format, tt.note, tt.avg, tt.mode)), 5*time.Second)
+		if !ok || stats[0].AvgLatency != tt.want || stats[0].NodeCount != 5 {
+			t.Errorf("%+v: got %v, %+v", tt, ok, stats[0])
+		}
+	}
+}
+
+func TestFLWConsVariants(t *testing.T) {
+	const format = " /10.0.0.1:1[1](queued=0,recved=1,sent=1,sid=%s,lop=PING,est=1427238717217,to=20001,%slzxid=0xffffffffffffffff,lresp=1427259255908,llat=0,minlat=0,avglat=1,maxlat=17)\n\n"
+	for _, tt := range []struct {
+		sid, lcxid        string
+		wantSID, wantCxid int64
+	}{
+		{"0x94c2989e04716b5", "lcxid=0x5,", 0x94c2989e04716b5, 5},
+		{"0x94c2989e04716b5", "", 0x94c2989e04716b5, -1}, // only pings so far
+		{"0x8000000000000001", "lcxid=0x5,", math.MinInt64 + 1, 5},
+	} {
+		servers, ok := FLWCons(oddServer(t, fmt.Sprintf(format, tt.sid, tt.lcxid)), 5*time.Second)
+		if !ok || len(servers[0].Clients) != 1 {
+			t.Errorf("%+v: got %v, %+v", tt, ok, servers[0])
+			continue
+		}
+		if got := servers[0].Clients[0]; got.SessionID != tt.wantSID || got.Lcxid != tt.wantCxid || got.MaxLatency != 17 {
+			t.Errorf("%+v: got %+v", tt, got)
+		}
+	}
+	if servers, ok := FLWCons(oddServer(t, strings.Repeat("x", 100_000)), 5*time.Second); ok || servers[0].Error == nil {
+		t.Error("an endless line is no problem")
 	}
 }

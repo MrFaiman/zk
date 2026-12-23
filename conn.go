@@ -44,6 +44,8 @@ var DefaultLogger Logger = defaultLogger{}
 
 const (
 	bufferSize = 1536 * 1024
+	// recvBufferSize is what the receive buffer starts with. It grows if needed.
+	recvBufferSize = 64 * 1024
 	// minConnBufferSize is the size of a ping: the packet's length and a requestHeader.
 	minConnBufferSize = 4 + 8
 	eventChanSize     = 6
@@ -289,8 +291,12 @@ func ConnectContext(ctx context.Context, servers []string, sessionTimeout time.D
 	return conn, ec, nil
 }
 
-// WithDialer returns a connection option specifying a non-default Dialer.
+// WithDialer returns a connection option specifying a non-default Dialer. A nil
+// dialer selects net.DialTimeout.
 func WithDialer(dialer Dialer) ConnOption {
+	if dialer == nil {
+		dialer = net.DialTimeout
+	}
 	return func(c *Conn) {
 		c.dialer = dialer
 	}
@@ -483,8 +489,11 @@ func (c *Conn) connect(ctx context.Context) error {
 			return closing()
 		}
 
+		// Next may take a while to look up addresses, so don't hold the lock.
+		var server string
+		server, retryStart = c.hostProvider.Next()
 		c.serverMu.Lock()
-		c.server, retryStart = c.hostProvider.Next()
+		c.server = server
 		c.serverMu.Unlock()
 
 		c.setState(StateConnecting)
@@ -616,6 +625,14 @@ func (c *Conn) runConnection(ctx context.Context) error {
 
 		if err := c.resendZkAuthFn(connCtx, c); err != nil {
 			c.logf("error in resending auth creds: %v", err)
+			if errors.Is(err, ErrAuthFailed) {
+				// This is going to happen again on the next connection, and
+				// nothing else would tell those who wait in the queue. Cancel
+				// first, so that watches among them aren't taken for rejected.
+				cancel()
+				c.setState(StateAuthFailed)
+				c.flushUnsentRequests(ErrAuthFailed)
+			}
 			return
 		}
 
@@ -644,10 +661,14 @@ func (c *Conn) runConnection(ctx context.Context) error {
 			c.logf("recv loop terminated: %v", err)
 		}
 	})
+	restored := true
 	if len(setWatches) > 0 {
-		wg.Go(func() { c.sendSetWatches(connCtx, setWatches) })
+		wg.Go(func() { restored = c.sendSetWatches(connCtx, setWatches) })
 	}
 	wg.Wait()
+	if restored {
+		c.session.restored()
+	}
 	return nil
 }
 
@@ -694,7 +715,9 @@ func isConnectionLoss(err error) bool {
 	return false
 }
 
-func (c *Conn) sendSetWatches(ctx context.Context, batches []*watchBatch) {
+// sendSetWatches restores watches. The result is false if the connection was lost
+// before the server has answered all requests.
+func (c *Conn) sendSetWatches(ctx context.Context, batches []*watchBatch) bool {
 	// TODO: Pipeline these so queue all of them up before waiting on any
 	// response. That will require some investigation to make sure there
 	// aren't failure modes where a blocking write to the channel of requests
@@ -706,11 +729,12 @@ func (c *Conn) sendSetWatches(ctx context.Context, batches []*watchBatch) {
 		}
 		c.logf("Failed to set previous watches: %v", err)
 		if ctx.Err() != nil || isConnectionLoss(err) {
-			return // they are restored on the next connection
+			return false // they are restored on the next connection
 		}
 		// Trying again won't help, so don't let the owners wait forever.
 		c.watches.end(batch, err)
 	}
+	return true
 }
 
 // authenticate performs the handshake on a new connection. It returns the zxid that
@@ -734,7 +758,7 @@ func (c *Conn) authenticate() (restoreFrom int64, err error) {
 	}
 
 	// Receive and decode a connect response.
-	frame, err := c.readFrame(c.conn, buf)
+	frame, err := c.readFrame(c.conn, buf, maxHandshakeSize)
 	if err != nil {
 		return 0, err
 	}
@@ -769,6 +793,12 @@ func (c *Conn) sendData(ctx context.Context, req *request) error {
 	}
 
 	n += n2
+
+	// If the caller has given up in the meantime, it may already have reused its
+	// data, so what is in the buffer now can be a mix of old and new.
+	if req.settled.Load() {
+		return nil
+	}
 
 	binary.BigEndian.PutUint32(c.buf[:4], uint32(n))
 
@@ -824,9 +854,13 @@ func (c *Conn) sendLoop(ctx context.Context) error {
 	}
 }
 
+// maxHandshakeSize is far more than the reply to a handshake needs. Without a limit,
+// the greeting of a server that speaks another protocol passes for a huge length.
+const maxHandshakeSize = 4096
+
 // readFrame reads one length-prefixed packet, into buf if it fits. The result is
-// only valid until buf is used again.
-func (c *Conn) readFrame(conn net.Conn, buf []byte) ([]byte, error) {
+// only valid until buf is used again. A positive limit is the maximum length.
+func (c *Conn) readFrame(conn net.Conn, buf []byte, limit int) ([]byte, error) {
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
 		return nil, fmt.Errorf("failed to read from connection: %w", err)
@@ -837,11 +871,12 @@ func (c *Conn) readFrame(conn net.Conn, buf []byte) ([]byte, error) {
 	if blen < 0 {
 		return nil, fmt.Errorf("received packet from server with invalid length %d", blen)
 	}
-	if c.maxBufferSize > 0 && blen > c.maxBufferSize {
-		return nil, fmt.Errorf("received packet from server with length %d, which exceeds max buffer size %d", blen, c.maxBufferSize)
+	if limit > 0 && blen > limit {
+		return nil, fmt.Errorf("received packet from server with length %d, which exceeds max buffer size %d", blen, limit)
 	}
 	if blen > cap(buf) {
-		buf = make([]byte, blen)
+		// Leave some room, or slowly growing packets need a new buffer each time.
+		buf = make([]byte, max(blen, min(2*cap(buf), bufferSize)))
 	}
 	buf = buf[:blen]
 
@@ -855,7 +890,7 @@ func (c *Conn) readFrame(conn net.Conn, buf []byte) ([]byte, error) {
 const responseHeaderSize = 16
 
 func (c *Conn) recvLoop(conn net.Conn) error {
-	sz := bufferSize
+	sz := recvBufferSize
 	if c.maxBufferSize > 0 {
 		sz = min(sz, c.maxBufferSize)
 	}
@@ -864,7 +899,7 @@ func (c *Conn) recvLoop(conn net.Conn) error {
 		if err := conn.SetReadDeadline(time.Now().Add(c.session.recvTimeout())); err != nil {
 			c.logf("failed to set connection deadline: %v", err)
 		}
-		frame, err := c.readFrame(conn, buf)
+		frame, err := c.readFrame(conn, buf, c.maxBufferSize)
 		conn.SetReadDeadline(time.Time{})
 		if err != nil {
 			return err
@@ -980,24 +1015,23 @@ func (c *Conn) AddAuth(scheme string, auth []byte) error {
 
 // AddAuthContext is like AddAuth, but gives up when ctx is done.
 func (c *Conn) AddAuthContext(ctx context.Context, scheme string, auth []byte) error {
-	_, err := c.request(ctx, opSetAuth, &setAuthRequest{Type: 0, Scheme: scheme, Auth: auth}, &setAuthResponse{}, nil)
+	auth = bytes.Clone(auth) // the caller may reuse it
+	_, err := c.request(ctx, opSetAuth, &setAuthRequest{Type: 0, Scheme: scheme, Auth: auth}, &setAuthResponse{}, func(_ *request, _ *responseHeader, err error) {
+		// Before the next reconnect, which needs them, can begin.
+		if err == nil {
+			c.rememberAuth(authCreds{scheme: scheme, auth: auth})
+		}
+	})
+	return err
+}
 
-	if err != nil {
-		return err
-	}
-
-	// Remember authdata so that it can be re-submitted on reconnect
-	//
+// rememberAuth stores credentials so that they are re-submitted on reconnect.
+func (c *Conn) rememberAuth(obj authCreds) {
 	// FIXME(prozlach): For now we treat "userfoo:passbar" and "userfoo:passbar2"
 	// as two different entries, which will be re-submitted on reconnect. Some
 	// research is needed on how ZK treats these cases and
 	// then maybe switch to something like "map[username] = password" to allow
 	// only single password for given user with users being unique.
-	obj := authCreds{
-		scheme: scheme,
-		auth:   bytes.Clone(auth), // the caller may reuse it
-	}
-
 	c.credsMu.Lock()
 	defer c.credsMu.Unlock()
 	known := slices.ContainsFunc(c.creds, func(cred authCreds) bool {
@@ -1006,8 +1040,6 @@ func (c *Conn) AddAuthContext(ctx context.Context, scheme string, auth []byte) e
 	if !known {
 		c.creds = append(c.creds, obj)
 	}
-
-	return nil
 }
 
 // Children returns the children of a znode.
@@ -1352,6 +1384,8 @@ type MultiResponse struct {
 	Error  error
 }
 
+var errNilOp = errors.New("zk: nil operation")
+
 // Multi executes multiple ZooKeeper operations or none of them. The provided
 // ops must be one of *CreateRequest, *DeleteRequest, *SetDataRequest, or
 // *CheckVersionRequest.
@@ -1367,10 +1401,12 @@ func (c *Conn) MultiContext(ctx context.Context, ops ...any) ([]MultiResponse, e
 	}
 	for _, op := range ops {
 		var opCode int32
+		var path string
+		var isSequential bool
 		switch op := op.(type) {
 		case *CreateRequest:
 			if op == nil {
-				return nil, errors.New("zk: nil operation")
+				return nil, errNilOp
 			}
 			createMode, err := parseCreateMode(op.Flags)
 			if err != nil {
@@ -1379,15 +1415,27 @@ func (c *Conn) MultiContext(ctx context.Context, ops ...any) ([]MultiResponse, e
 			if createMode.isTTL {
 				return nil, fmt.Errorf("Multi can't create nodes with a TTL: %w", ErrInvalidFlags)
 			}
-			opCode = createOpCode(createMode)
+			opCode, path, isSequential = createOpCode(createMode), op.Path, createMode.isSequential
 		case *SetDataRequest:
-			opCode = opSetData
+			if op == nil {
+				return nil, errNilOp
+			}
+			opCode, path = opSetData, op.Path
 		case *DeleteRequest:
-			opCode = opDelete
+			if op == nil {
+				return nil, errNilOp
+			}
+			opCode, path = opDelete, op.Path
 		case *CheckVersionRequest:
-			opCode = opCheck
+			if op == nil {
+				return nil, errNilOp
+			}
+			opCode, path = opCheck, op.Path
 		default:
 			return nil, fmt.Errorf("unknown operation type %T", op)
+		}
+		if err := validatePath(path, isSequential); err != nil {
+			return nil, err
 		}
 		req.Ops = append(req.Ops, multiRequestOp{multiHeader{opCode, false, -1}, op})
 	}
@@ -1494,6 +1542,12 @@ func resendZkAuth(ctx context.Context, c *Conn) error {
 				return fmt.Errorf("failed connection setAuth request: %w", err)
 			}
 		case <-ctx.Done():
+			// Servers hang up right after rejecting credentials.
+			if !rq.settle() {
+				if err := <-rq.recvChan; err != nil {
+					return fmt.Errorf("failed connection setAuth request: %w", err)
+				}
+			}
 			c.logf("recv closed, cancel re-submitting credentials")
 			return nil
 		case <-c.shouldQuit:

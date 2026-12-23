@@ -18,21 +18,24 @@ PACKAGES := $(shell go list ./... | grep -v examples)
 .DEFAULT_GOAL := test
 
 $(ZK):
-	wget $(ZK_URL)
+	wget -O $(ZK).tar.gz $(ZK_URL)
+	wget -O - $(ZK_URL).sha512 | shasum -a 512 -c -
 	tar -zxf $(ZK).tar.gz
 	rm $(ZK).tar.gz
 
+# phony, so that the link follows ZK_VERSION
+.PHONY: zookeeper
 zookeeper: $(ZK)
 	# we link to a standard directory path so then the tests dont need to find based on version
 	# in the test code. this allows backward compatable testing.
-	ln -s $(ZK) zookeeper
+	ln -sfn $(ZK) zookeeper
 
 .PHONY: setup
 setup: zookeeper
 
 .PHONY: lint
 lint:
-	go fmt ./...
+	@unformatted=$$(gofmt -l .); test -z "$$unformatted" || { echo "not formatted: $$unformatted"; exit 1; }
 	go vet ./...
 
 .PHONY: build

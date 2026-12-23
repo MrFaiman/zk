@@ -38,6 +38,8 @@ func (o lookupTimeoutOption) apply(provider *DNSHostProvider) {
 // the Java StaticHostProvider, resolving hosts from DNS during the call
 // to Init. Hosts are resolved again whenever all known servers have been
 // tried without success, in case their addresses have changed.
+//
+// It keeps track of a single connection, so don't use one for several.
 type DNSHostProvider struct {
 	mu            sync.Mutex // Protects everything below.
 	configured    []hostAddrs
@@ -77,6 +79,10 @@ func (hp *DNSHostProvider) initContext(ctx context.Context, servers []string) er
 		host, port, err := net.SplitHostPort(server)
 		if err != nil {
 			return err
+		}
+		// Otherwise every attempt to connect would fail.
+		if n, err := net.LookupPort("tcp", port); err != nil || n == 0 {
+			return fmt.Errorf("zk: invalid port in server address %q", server)
 		}
 		configured[i] = hostAddrs{host: host, port: port}
 	}

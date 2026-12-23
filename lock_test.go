@@ -325,3 +325,44 @@ func TestIntegration_AbandonedLockWatches(t *testing.T) {
 		t.Error("the next in line didn't get the lock")
 	}
 }
+
+// If the node of a waiting lock is deleted, others don't wait for it, so it must not
+// be granted.
+func TestIntegration_LockNodeDeleted(t *testing.T) {
+	ts, err := StartTestCluster(t, 1, nil, logWriter{t: t, p: "[ZKERR] "})
+	requireNoErrorf(t, err)
+	defer ts.Stop()
+	zk, _, err := ts.ConnectAll()
+	requireNoErrorf(t, err)
+	defer zk.Close()
+
+	holder := NewLock(zk, "/lock", WorldACL(PermAll))
+	requireNoErrorf(t, holder.Lock())
+	waiter := NewLock(zk, "/lock", WorldACL(PermAll))
+	result := make(chan error, 1)
+	go func() { result <- waiter.Lock() }()
+
+	var deleted bool
+	for start := time.Now(); !deleted && time.Since(start) < 10*time.Second; time.Sleep(50 * time.Millisecond) {
+		children, _, err := zk.Children("/lock")
+		requireNoErrorf(t, err)
+		for _, child := range children {
+			if path := "/lock/" + child; len(children) == 2 && path != holder.node.path {
+				requireNoErrorf(t, zk.Delete(path, -1))
+				deleted = true
+			}
+		}
+	}
+	if !deleted {
+		t.Fatal("the second lock never got in line")
+	}
+	requireNoErrorf(t, holder.Unlock())
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrNoNode) {
+			t.Errorf("got error %v, want %v", err, ErrNoNode)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("still waiting")
+	}
+}

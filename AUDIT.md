@@ -2,6 +2,7 @@
 
 Date: 2026-12-13. Sections 1 to 6 describe the code before any of the fixes below
 were made. Section 7 tells what was done about it.
+Section 8 is about a later review.
 
 | Short name | Repository | Commit | `go` line |
 |---|---|---|---|
@@ -286,3 +287,41 @@ Run on commit `f8f77f8`, the last code change:
 | golangci-lint 2.16 | 0 issues |
 | `go test -race ./...` on ZooKeeper 3.9.7 with Go 1.25, 1.26 and 1.27 | 100 passed, 0 failed, 0 skipped, no races (each) |
 | `go test -race ./...` on ZooKeeper 3.8.8 with Go 1.25 and 1.27 | 100 passed, 0 failed, 0 skipped, no races (each) |
+
+## 8. Second review
+
+Date: 2026-12-23, of commit `a25341c`. Each fix has a test that failed on that commit.
+"Real" means that the bug was also reproduced on ZooKeeper 3.9.7; the others were
+reproduced with a fake server or a unit test only.
+
+| Severity | Problem | Tests |
+|---|---|---|
+| high | A lock was granted although its node was gone (session expired, or somebody deleted it), so two clients could hold it. Real | `TestLockNodeVanished`, `TestLockSessionExpires`, `TestIntegration_LockNodeDeleted` |
+| high | A lock node given up during an outage longer than the session timeout stayed in line if the session survived, and blocked everybody behind it | `TestAbandonGivesUp` |
+| high | Changes were missed for good if the connection dropped before all watches were restored | `TestRestoreWatchesCutShort`, `TestRestoreWatchesAfterOtherRequest`, `TestSessionRestoreCutShort` |
+| medium | A write that was cancelled while being encoded could be sent with data the caller had already overwritten | `TestGiveUpWhileEncoding` |
+| medium | Credentials rejected on reconnect left requests waiting forever | `TestRejectedCredentials` |
+| medium | The greeting of another protocol was taken for a packet length, and over 1 GB allocated for it | `TestHandshakeWithOtherProtocol` |
+| medium | `Lock` panicked if the parent node kept vanishing | `TestLockParentKeepsVanishing` |
+| medium | `FLWSrvr` and `FLWCons` rejected valid output, and session IDs with the top bit set were wrong | `TestFLWSrvrVariants`, `TestFLWConsVariants` |
+| medium | Addresses that can't work, such as `host:2181/chroot`, were accepted | `TestConnectInvalidAddress`, `TestFormatServers` |
+| low | Truncated packets were completed with old data from the buffer | `TestDecodeTruncated` |
+| low | `AddAuth` could forget credentials if the connection dropped at once | `TestAddAuthRemembersBeforeReturning` |
+| low | The session timeout to ask for shrank to the smallest one ever granted | `TestSessionResume` |
+| low | `validatePath` differed from Java's `PathUtils`, and `Multi` and `Lock` didn't check paths | `TestValidatePath`, `TestMultiInvalidPath`, `TestLockInvalidPath` |
+| low | `Lock` failed below a node that may not be read | `TestLockParentNotReadable` |
+| low | `Server` blocked during DNS lookups, and a nil dialer crashed the process | `TestServerDuringLookup`, `TestNilDialer` |
+
+Changes that callers may notice:
+- `Lock` can return `ErrNoNode` if its node disappears while waiting.
+- Requests can fail with `ErrAuthFailed`, and there is an event with `StateAuthFailed`.
+- `Connect` returns an error for invalid ports, and `Multi` for invalid paths.
+
+Left alone:
+- **Overflow of the sequence number in locks** (after 2^31 attempts on one path): from
+  reading the server's source, the counter gets stuck, and several clients then get the
+  same number and all hold the lock. Not tested on a real server.
+- **A single server** counts as "all servers failed" on each reconnect, so waiting requests
+  fail with `ErrNoServer`, and the client pauses for a second first.
+- **A cancelled write** no longer sends overwritten data, but the client can still read the
+  caller's slice for a moment after the call has returned, which is a data race.
