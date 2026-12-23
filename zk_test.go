@@ -387,27 +387,46 @@ func TestIntegration_IncrementalReconfig(t *testing.T) {
 	// reflect.DeepEqual(bytes.Split(data, []byte("\n")), []byte("version=100000000"))
 
 	// remove node 3.
-	_, err = zk.IncrementalReconfig(nil, []string{"3"}, -1)
-	if err != nil && err == ErrConnectionClosed {
-		t.Log("conneciton closed is fine since the cluster re-elects and we dont reconnect")
-	} else {
-		requireNoErrorf(t, err, "failed to remove node from cluster")
-	}
+	reconfigure(t, zk, func(config string) bool { return !strings.Contains(config, "server.3=") }, func() error {
+		_, err := zk.IncrementalReconfig(nil, []string{"3"}, -1)
+		return err
+	})
 
 	// add node a new 4th node
 	server := fmt.Sprintf("server.%d=%s:%d:%d;%d", testSrvConfig.ID, testSrvConfig.Host, testSrvConfig.PeerPort, testSrvConfig.LeaderElectionPort, cfg.ClientPort)
-	// While the cluster elects a new leader, no server accepts the client. It then
-	// gives up on requests that it hasn't sent yet, so it is safe to try again.
-	for start := time.Now(); ; time.Sleep(100 * time.Millisecond) {
-		_, err = zk.IncrementalReconfig([]string{server}, nil, -1)
-		if !errors.Is(err, ErrNoServer) || time.Since(start) > 10*time.Second {
-			break
+	reconfigure(t, zk, func(config string) bool { return strings.Contains(config, "server.4=") }, func() error {
+		_, err := zk.IncrementalReconfig([]string{server}, nil, -1)
+		return err
+	})
+}
+
+// reconfigure repeats reconfig until the configuration of the cluster is as wanted.
+// A new leader may be elected meanwhile. Then no server accepts the client for a
+// while, and if the connection is lost, only the configuration tells whether the
+// change was made.
+func reconfigure(t *testing.T, zk *Conn, wanted func(config string) bool, reconfig func() error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	for ; ; time.Sleep(100 * time.Millisecond) {
+		_, err := zk.SyncContext(ctx, "/zookeeper/config")
+		var config []byte
+		if err == nil {
+			config, _, err = zk.GetContext(ctx, "/zookeeper/config")
 		}
-	}
-	if err != nil && err == ErrConnectionClosed {
-		t.Log("conneciton closed is fine since the cluster re-elects and we dont reconnect")
-	} else {
-		requireNoErrorf(t, err, "failed to add new server to cluster")
+		if err == nil {
+			if wanted(string(config)) {
+				return
+			}
+			err = reconfig()
+		}
+		switch {
+		case ctx.Err() != nil:
+			t.Fatalf("cluster is still not reconfigured: %v, configuration:\n%s", err, config)
+		case err == nil, isConnectionLoss(err), errors.Is(err, ErrNewConfigNoQuorum), errors.Is(err, ErrReconfigInProgress):
+		default:
+			t.Fatalf("failed to reconfigure cluster: %v", err)
+		}
 	}
 }
 
@@ -439,8 +458,11 @@ func TestIntegration_Reconfig(t *testing.T) {
 
 	// essentially remove the first node
 	var s []string
-	for _, host := range ts.Config.Servers[1:] {
-		s = append(s, fmt.Sprintf("server.%d=%s:%d:%d;%d\n", host.ID, host.Host, host.PeerPort, host.LeaderElectionPort, ts.Config.ClientPort))
+	for i, host := range ts.Config.Servers {
+		if i == 0 {
+			continue
+		}
+		s = append(s, fmt.Sprintf("server.%d=%s:%d:%d;%d\n", host.ID, host.Host, host.PeerPort, host.LeaderElectionPort, ts.Servers[i].Port))
 	}
 
 	_, err = zk.Reconfig(s, -1)
@@ -448,8 +470,8 @@ func TestIntegration_Reconfig(t *testing.T) {
 
 	// reconfig to all the hosts again
 	s = []string{}
-	for _, host := range ts.Config.Servers {
-		s = append(s, fmt.Sprintf("server.%d=%s:%d:%d;%d\n", host.ID, host.Host, host.PeerPort, host.LeaderElectionPort, ts.Config.ClientPort))
+	for i, host := range ts.Config.Servers {
+		s = append(s, fmt.Sprintf("server.%d=%s:%d:%d;%d\n", host.ID, host.Host, host.PeerPort, host.LeaderElectionPort, ts.Servers[i].Port))
 	}
 
 	_, err = zk.Reconfig(s, -1)
@@ -568,10 +590,15 @@ func TestIntegration_IfAuthdataSurvivesReconnect(t *testing.T) {
 		t.Fatalf("Fetching data with auth failed: %+v", err)
 	}
 
-	ts.StopAllServers()
-	ts.StartAllServers()
+	requireNoErrorf(t, ts.StopAllServers())
+	requireNoErrorf(t, ts.StartAllServers())
 
-	_, _, err = zk.Get(testNode)
+	// The client may not be back yet.
+	for start := time.Now(); time.Since(start) < 10*time.Second; time.Sleep(100 * time.Millisecond) {
+		if _, _, err = zk.Get(testNode); !isConnectionLoss(err) {
+			break
+		}
+	}
 	if err != nil {
 		t.Fatalf("Fetching data after reconnect failed: %+v", err)
 	}
