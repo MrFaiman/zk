@@ -17,16 +17,18 @@ var (
 	// date is either MM/DD/YYYY or, in current releases, YYYY-MM-DD.
 	srvrRegexp = regexp.MustCompile(`(?m:\A` +
 		`^Zookeeper version: ([A-Za-z0-9\.\-]+), built on ([\d/\-]+ \d\d:\d\d [A-Za-z0-9:\+\-]+).*\n` +
-		`^Latency min/avg/max: (\d+)/([0-9.]+)/(\d+).*\n` +
+		`(?:^READ-ONLY mode.*\n)?` +
+		`^Latency min/avg/max: (\d+)/([0-9.E\-]+)/(\d+).*\n` +
 		`^Received: (\d+).*\n^Sent: (\d+).*\n^Connections: (\d+).*\n^Outstanding: (\d+).*\n` +
 		`^Zxid: (0x[A-Za-z0-9]+).*\n^Mode: (\w+).*\n^Node count: (\d+))`)
 
 	// one line of the 'cons' output. What follows the counters is missing for
-	// connections without a session, like the one that asks for this output.
+	// connections without a session, like the one that asks for this output. The
+	// lcxid is missing if the client has sent nothing but pings on this connection.
 	consRegexp = regexp.MustCompile(
 		`^ [^/]*/(\S+:\d+)\[\d+\]\(queued=(\d+),recved=(\d+),sent=(\d+)` +
 			`(?:,sid=(0x[A-Za-z0-9]+),lop=(\w+),est=(\d+),to=(\d+),` +
-			`lcxid=(0x[A-Za-z0-9]+),lzxid=(0x[A-Za-z0-9]+),lresp=(\d+),llat=(\d+),minlat=(\d+),avglat=(\d+),maxlat=(\d+))?\)`)
+			`(?:lcxid=(0x[A-Za-z0-9]+),)?lzxid=(0x[A-Za-z0-9]+),lresp=(\d+),llat=(\d+),minlat=(\d+),avglat=(\d+),maxlat=(\d+))?\)`)
 
 	errNoMatch = errors.New("unable to parse fields from zookeeper response (no regex matches)")
 )
@@ -160,7 +162,8 @@ func FLWRuok(servers []string, timeout time.Duration) []bool {
 // pulls the cons output from each server.
 //
 // The result includes connections without a session, such as the one that is used
-// for this request. Only Addr, Queued, Received and Sent are set for those.
+// for this request. Only Addr, Queued, Received and Sent are set for those. Lcxid
+// is -1 if the server doesn't report one.
 //
 // As with FLWSrvr, the boolean value indicates whether one of the requests had
 // an issue. The Clients struct has an Error value that can be checked.
@@ -214,10 +217,13 @@ func FLWCons(servers []string, timeout time.Duration) ([]*ServerClients, bool) {
 				continue
 			}
 
-			sid, _ := strconv.ParseInt(match[4], 0, 64)
+			sid, _ := parseInt64(match[4])
 			est, _ := strconv.ParseInt(match[6], 0, 64)
 			timeout, _ := strconv.ParseInt(match[7], 0, 32)
-			lcxid, _ := parseInt64(match[8])
+			lcxid := int64(-1) // what the server has internally if there is none
+			if match[8] != "" {
+				lcxid, _ = parseInt64(match[8])
+			}
 			lzxid, _ := parseInt64(match[9])
 			lresp, _ := strconv.ParseInt(match[10], 0, 64)
 			llat, _ := strconv.ParseInt(match[11], 0, 32)
@@ -230,8 +236,8 @@ func FLWCons(servers []string, timeout time.Duration) ([]*ServerClients, bool) {
 				Received:      recvd,
 				Sent:          sent,
 				SessionID:     sid,
-				Lcxid:         int64(lcxid),
-				Lzxid:         int64(lzxid),
+				Lcxid:         lcxid,
+				Lzxid:         lzxid,
 				Timeout:       int32(timeout),
 				LastLatency:   int32(llat),
 				MinLatency:    int32(minlat),
@@ -242,6 +248,11 @@ func FLWCons(servers []string, timeout time.Duration) ([]*ServerClients, bool) {
 				Addr:          match[0],
 				LastOperation: match[5],
 			})
+		}
+
+		if err := scan.Err(); err != nil {
+			parseErr = err
+			imOk = false
 		}
 
 		sc[i] = &ServerClients{Clients: clients, Error: parseErr}
