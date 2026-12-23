@@ -194,9 +194,12 @@ type deleteServer struct {
 }
 
 func (s *deleteServer) handle(c fakeConn) {
-	if c.handshake() != nil {
-		return
+	if c.handshake() == nil {
+		s.answer(c)
 	}
+}
+
+func (s *deleteServer) answer(c fakeConn) {
 	for {
 		hdr, body, err := c.readRequest()
 		if err != nil {
@@ -238,6 +241,7 @@ func TestAbandonKnownNode(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				server := deleteServer{codes: tt.codes}
 				c, _ := connectFake(t, fakeDialer(server.handle))
+				getSession(t, c)
 				n := &protectedNode{c: c, dir: "/l", prefix: "x-", path: "/l/x-0000000001"}
 				n.abandon()
 				time.Sleep(5 * time.Second)
@@ -252,22 +256,58 @@ func TestAbandonKnownNode(t *testing.T) {
 	}
 }
 
-// Once the session would have expired, the server has removed the node itself.
+// getSession waits until c has a session.
+func getSession(t *testing.T, c *Conn) {
+	t.Helper()
+	for start := time.Now(); c.State() != StateHasSession; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("no session")
+		}
+	}
+}
+
+// The session, and the node with it, can survive for longer than its timeout if all
+// servers were down. Only a new session proves that the node is gone.
 func TestAbandonGivesUp(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		server := deleteServer{codes: slices.Repeat([]ErrCode{errOperationTimeout}, 1000)}
-		c, _ := connectFake(t, fakeDialer(server.handle))
+		expire := make(chan struct{})
+		c, _ := connectFake(t, fakeDialer(func(c fakeConn) {
+			switch c.n {
+			case 1:
+				go func() {
+					<-expire
+					c.Close()
+				}()
+				server.handle(c)
+			case 2:
+				c.handshakeWith(&connectResponse{Passwd: emptyPassword})
+			default:
+				if c.handshakeWith(&connectResponse{TimeOut: 10000, SessionID: 2, Passwd: emptyPassword}) == nil {
+					server.answer(c)
+				}
+			}
+		}))
+		getSession(t, c)
 		(&protectedNode{c: c, dir: "/l", path: "/l/x"}).abandon()
-		time.Sleep(11 * time.Second) // the session timeout is 10 s
 		count := func() int {
 			server.mu.Lock()
 			defer server.mu.Unlock()
 			return len(server.requests)
 		}
+		time.Sleep(time.Minute) // the session timeout is 10 s
 		before := count()
+		time.Sleep(time.Minute)
+		if after := count(); before < 10 || after-before < 10 {
+			t.Errorf("%d attempts in the first minute, %d in the second", before, after-before)
+		}
+
+		close(expire)
 		time.Sleep(10 * time.Second)
-		if after := count(); before < 50 || after != before {
-			t.Errorf("%d attempts within the session timeout, %d after it", before, after-before)
+		before = count()
+		time.Sleep(time.Minute)
+		if after := count(); after != before {
+			t.Errorf("%d attempts in a new session", after-before)
 		}
 	})
 }

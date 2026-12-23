@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -37,18 +37,28 @@ func NewLock(c *Conn, path string, acl []ACL) *Lock {
 	}
 }
 
-// lockNodeRegexp matches the names of lock nodes, up to the sequence number. The
-// second form is what the python client (kazoo) uses for its exclusive and
-// shared locks. The sequence number turns negative when the counter overflows.
-var lockNodeRegexp = regexp.MustCompile(`(?:(?:^|[-/])lock-|__r?lock__)(-?\d+)$`)
-
-// parseSeq returns the sequence number of a lock node.
+// parseSeq returns the sequence number of a lock node. It turns negative when the
+// counter overflows.
 func parseSeq(path string) (int, error) {
-	m := lockNodeRegexp.FindStringSubmatch(path)
-	if m == nil {
+	prefix := strings.TrimRight(path, "0123456789")
+	hasDigits := len(prefix) < len(path)
+	if p, ok := strings.CutSuffix(prefix, "-"); ok && isLockPrefix(p) {
+		prefix = p // the dash is a minus sign
+	}
+	if !hasDigits || !isLockPrefix(prefix) {
 		return 0, fmt.Errorf("zk: %q is not a lock node", path)
 	}
-	return strconv.Atoi(m[1])
+	return strconv.Atoi(path[len(prefix):])
+}
+
+// isLockPrefix reports whether s is what the path of a lock node looks like up to
+// the sequence number. The last two forms are what the python client (kazoo) uses
+// for its exclusive and shared locks.
+func isLockPrefix(s string) bool {
+	if p, ok := strings.CutSuffix(s, "lock-"); ok {
+		return p == "" || strings.HasSuffix(p, "-") || strings.HasSuffix(p, "/")
+	}
+	return strings.HasSuffix(s, "__lock__") || strings.HasSuffix(s, "__rlock__")
 }
 
 // Lock attempts to acquire the lock. It works like LockWithData, but it doesn't
@@ -94,34 +104,19 @@ func (l *Lock) lock(ctx context.Context, data []byte, wait bool) error {
 		return ErrDeadlock
 	}
 
+	if err := validatePath(l.path, false); err != nil {
+		return err
+	}
 	prefix := l.path + "/lock-"
 
 	var node *protectedNode
 	var err error
 	for range 3 {
 		node, err = l.c.createProtected(ctx, prefix, data, l.acl)
-		if errors.Is(err, ErrNoNode) {
-			// Create parent node.
-			parts := strings.Split(l.path, "/")
-			var pth strings.Builder
-			for _, p := range parts[1:] {
-				var exists bool
-				pth.WriteString("/" + p)
-				exists, _, err = l.c.ExistsContext(ctx, pth.String())
-				if err != nil {
-					return err
-				}
-				if exists {
-					continue
-				}
-				_, err = l.c.CreateContext(ctx, pth.String(), []byte{}, 0, l.acl)
-				if err != nil && !errors.Is(err, ErrNodeExists) {
-					return err
-				}
-			}
-		} else if err == nil {
+		if !errors.Is(err, ErrNoNode) {
 			break
-		} else {
+		}
+		if err := l.createParents(ctx); err != nil {
 			return err
 		}
 	}
@@ -134,7 +129,7 @@ func (l *Lock) lock(ctx context.Context, data []byte, wait bool) error {
 		return err
 	}
 
-	if err := l.wait(ctx, seq, wait); err != nil {
+	if err := l.wait(ctx, node, seq, wait); err != nil {
 		if errors.Is(err, ErrLockHeld) {
 			// Don't return before the node is gone if that's possible, for the
 			// sake of others that only try.
@@ -152,13 +147,43 @@ func (l *Lock) lock(ctx context.Context, data []byte, wait bool) error {
 	return nil
 }
 
-// wait blocks until the node with the given sequence number is the first in
+// createParents creates the node of the lock and those above it, unless they exist.
+func (l *Lock) createParents(ctx context.Context) error {
+	var pth strings.Builder
+	for p := range strings.SplitSeq(l.path[1:], "/") {
+		pth.WriteString("/" + p)
+		exists, _, err := l.c.ExistsContext(ctx, pth.String())
+		if errors.Is(err, ErrNoAuth) {
+			continue // only a node that exists can be off limits
+		}
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		_, err = l.c.CreateContext(ctx, pth.String(), []byte{}, 0, l.acl)
+		if err != nil && !errors.Is(err, ErrNodeExists) {
+			return err
+		}
+	}
+	return nil
+}
+
+// wait blocks until node, which has the given sequence number, is the first in
 // line for the lock. If it isn't and block is false, wait returns ErrLockHeld.
-func (l *Lock) wait(ctx context.Context, seq int, block bool) error {
+func (l *Lock) wait(ctx context.Context, node *protectedNode, seq int, block bool) error {
+	name := strings.TrimPrefix(node.path, l.path+"/")
 	for {
 		children, _, err := l.c.ChildrenContext(ctx, l.path)
 		if err != nil {
 			return err
+		}
+
+		// The session may have expired since the last request, or somebody may have
+		// deleted the node. Without it, others can get the lock as well.
+		if !slices.Contains(children, name) {
+			return fmt.Errorf("zk: lock node %q is gone: %w", node.path, ErrNoNode)
 		}
 
 		lowestSeq := seq
@@ -217,7 +242,8 @@ func (l *Lock) wait(ctx context.Context, seq int, block bool) error {
 // ErrNoNode means that the lock node was already gone, for example because the
 // session has expired: the lock was lost some time ago and somebody else may have
 // held it since. This instance is unlocked then and can be used again. After any
-// other error the lock is still held.
+// other error Unlock has to be called again. If the connection was lost, the lock may
+// already have been released, in which case the next call returns ErrNoNode.
 func (l *Lock) Unlock() error {
 	if l.node == nil {
 		return ErrNotLocked

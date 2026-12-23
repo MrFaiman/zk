@@ -109,21 +109,24 @@ func (n *protectedNode) abandon() {
 		return n.remove(ctx)
 	}
 
+	// Time alone doesn't tell whether the server has removed the node: a new leader
+	// gives every session its full timeout again. Only a new session does.
+	session := n.c.SessionID()
 	go func() {
-		// If the server can't be reached for this long, it expires the session
-		// and removes the node itself.
-		ctx, cancel := context.WithTimeout(context.Background(), n.c.session.timeout())
-		defer cancel()
-		for {
-			err := attempt(ctx)
+		const maxDelay = 5 * time.Second
+		for delay := 100 * time.Millisecond; ; delay = min(2*delay, maxDelay) {
+			err := attempt(context.Background())
 			if err == nil || errors.Is(err, ErrNoNode) || errors.Is(err, ErrNoAuth) || errors.Is(err, ErrSessionExpired) {
 				return
 			}
-			select {
-			case <-time.After(100 * time.Millisecond):
-			case <-ctx.Done():
-				n.c.logf("failed to remove abandoned node %q below %q: %v", n.prefix, n.parent(), err)
+			if id := n.c.SessionID(); id != session && id != 0 {
 				return
+			}
+			if delay == maxDelay {
+				n.c.logf("failed to remove abandoned node %q below %q, trying again: %v", n.prefix, n.parent(), err)
+			}
+			select {
+			case <-time.After(delay):
 			case <-n.c.shouldQuit:
 				return // ends the session, and the node with it
 			}
