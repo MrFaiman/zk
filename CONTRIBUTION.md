@@ -43,11 +43,11 @@ Some good external resources for style:
 1. [Effective Go](https://golang.org/doc/effective_go.html)
 2. [The Go common mistakes guide](https://github.com/golang/go/wiki/CodeReviewComments)
 
-All code should be error-free when run through `golint` and `go vet`. We
+All code should be error-free when run through [`golangci-lint`](https://golangci-lint.run) and `go vet`. We
 recommend setting up your editor to:
 
 * Run `goimports` on save
-* Run `golint` and `go vet` to check for errors
+* Run `golangci-lint run` and `go vet` to check for errors
 
 You can find information in editor support for Go tools here:
 <https://github.com/golang/go/wiki/IDEsAndTextEditorPlugins>
