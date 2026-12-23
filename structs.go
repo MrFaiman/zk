@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -462,7 +463,9 @@ func decodePacket(buf []byte, st any) (n int, err error) {
 	if v.Kind() != reflect.Pointer || v.IsNil() {
 		return 0, ErrPtrExpected
 	}
-	return decodePacketValue(buf, v)
+	// Slicing is checked against the capacity, so without this a truncated packet
+	// would be completed with whatever follows it in the buffer.
+	return decodePacketValue(slices.Clip(buf), v)
 }
 
 func decodePacketValue(buf []byte, v reflect.Value) (int, error) {
@@ -481,17 +484,17 @@ func decodePacketValue(buf []byte, v reflect.Value) (int, error) {
 	default:
 		return n, ErrUnhandledFieldType
 	case reflect.Struct:
-		if de, ok := rv.Interface().(decoder); ok {
-			return de.Decode(buf)
-		} else if de, ok := v.Interface().(decoder); ok {
-			return de.Decode(buf)
-		} else {
-			for i := range v.NumField() {
-				n2, err := decodePacketValue(buf[n:], v.Field(i))
-				n += n2
-				if err != nil {
-					return n, err
-				}
+		// Decoders have pointer receivers. Calling Interface on a struct copies it.
+		if rv.Kind() == reflect.Pointer {
+			if de, ok := rv.Interface().(decoder); ok {
+				return de.Decode(buf)
+			}
+		}
+		for i := range v.NumField() {
+			n2, err := decodePacketValue(buf[n:], v.Field(i))
+			n += n2
+			if err != nil {
+				return n, err
 			}
 		}
 	case reflect.Bool:
@@ -574,17 +577,17 @@ func encodePacketValue(buf []byte, v reflect.Value) (int, error) {
 	default:
 		return n, ErrUnhandledFieldType
 	case reflect.Struct:
-		if en, ok := rv.Interface().(encoder); ok {
-			return en.Encode(buf)
-		} else if en, ok := v.Interface().(encoder); ok {
-			return en.Encode(buf)
-		} else {
-			for i := range v.NumField() {
-				n2, err := encodePacketValue(buf[n:], v.Field(i))
-				n += n2
-				if err != nil {
-					return n, err
-				}
+		// Encoders have pointer receivers. Calling Interface on a struct copies it.
+		if rv.Kind() != reflect.Struct {
+			if en, ok := rv.Interface().(encoder); ok {
+				return en.Encode(buf)
+			}
+		}
+		for i := range v.NumField() {
+			n2, err := encodePacketValue(buf[n:], v.Field(i))
+			n += n2
+			if err != nil {
+				return n, err
 			}
 		}
 	case reflect.Bool:

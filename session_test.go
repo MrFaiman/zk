@@ -14,14 +14,15 @@ import (
 
 var testPassword = slices.Repeat([]byte{7}, 16)
 
-// resumableSession returns a session that the server has accepted with a timeout
-// of 10 s, that has seen zxid 42 and has just lost its connection.
+// resumableSession returns a session that asked for a timeout of 4 s and was granted
+// 10 s, that has seen zxid 42 and has just lost its connection.
 func resumableSession(t *testing.T) *session {
 	t.Helper()
 	s := newSession(4000)
 	if from, err := s.accepted(&connectResponse{TimeOut: 10000, SessionID: 1, Passwd: testPassword}); from != 0 || err != nil {
 		t.Fatalf("accepted returned %d, %v", from, err)
 	}
+	s.restored()
 	s.saw(42)
 	s.disconnected()
 	return s
@@ -41,7 +42,7 @@ func TestSessionResume(t *testing.T) {
 	checkHandshake(t, s, connectRequest{TimeOut: 4000, Passwd: emptyPassword})
 
 	s = resumableSession(t)
-	resume := connectRequest{SessionID: 1, LastZxidSeen: 42, TimeOut: 10000, Passwd: testPassword}
+	resume := connectRequest{SessionID: 1, LastZxidSeen: 42, TimeOut: 4000, Passwd: testPassword}
 	checkHandshake(t, s, resume)
 	s.saw(0) // some replies have no zxid
 	s.saw(-1)
@@ -65,7 +66,7 @@ func TestSessionExpired(t *testing.T) {
 	if s.failed(err) {
 		t.Error("expiry was mistaken for a refusal")
 	}
-	checkHandshake(t, s, connectRequest{TimeOut: 10000, Passwd: emptyPassword})
+	checkHandshake(t, s, connectRequest{TimeOut: 4000, Passwd: emptyPassword})
 }
 
 func TestSessionInvalidTimeout(t *testing.T) {
@@ -75,7 +76,7 @@ func TestSessionInvalidTimeout(t *testing.T) {
 		if err == nil || s.failed(err) {
 			t.Errorf("timeout of %d ms: got error %v", timeout, err)
 		}
-		checkHandshake(t, s, connectRequest{SessionID: 1, LastZxidSeen: 42, TimeOut: 10000, Passwd: testPassword})
+		checkHandshake(t, s, connectRequest{SessionID: 1, LastZxidSeen: 42, TimeOut: 4000, Passwd: testPassword})
 	}
 }
 
@@ -84,7 +85,7 @@ func TestSessionInvalidTimeout(t *testing.T) {
 func TestSessionRefused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := resumableSession(t)
-		resume := connectRequest{SessionID: 1, LastZxidSeen: 42, TimeOut: 10000, Passwd: testPassword}
+		resume := connectRequest{SessionID: 1, LastZxidSeen: 42, TimeOut: 4000, Passwd: testPassword}
 
 		time.Sleep(10 * time.Second)
 		if s.failed(io.EOF) {
@@ -120,6 +121,32 @@ func TestSessionRefused(t *testing.T) {
 			t.Error("the time without a connection didn't start afresh")
 		}
 	})
+}
+
+// If restoring watches is cut short, replies that arrived in the meantime must not
+// make the client skip the changes before them.
+func TestSessionRestoreCutShort(t *testing.T) {
+	s := resumableSession(t)
+	accept := func(want int64) {
+		t.Helper()
+		from, err := s.accepted(&connectResponse{TimeOut: 10000, SessionID: 1, Passwd: testPassword})
+		if from != want || err != nil {
+			t.Errorf("accepted returned %d, %v, want %d", from, err, want)
+		}
+	}
+	accept(42)
+	s.saw(100)
+	s.disconnected()
+	accept(42)
+	s.restored()
+	s.disconnected()
+	accept(100)
+
+	s.failed(ErrSessionExpired)
+	accept(0)
+	s.restored()
+	s.saw(200)
+	accept(200)
 }
 
 // Without a zxid there is nothing to give up on.

@@ -12,22 +12,26 @@ import (
 // session is what the client knows about its session, and the rules for resuming
 // it on another connection. It doesn't talk to the server itself.
 //
-// For each connection, call handshake, then either accepted or failed, and after
-// accepted finally disconnected. These methods must not be called concurrently,
-// but all others may be called at any time.
+// For each connection, call handshake, then either accepted or failed. After accepted
+// follow restored, unless the connection ends too early for that, and disconnected.
+// These methods must not be called concurrently, but all others may be called at any
+// time.
 type session struct {
 	id        atomic.Int64
 	lastZxid  atomic.Int64
-	timeoutMs atomic.Int32
+	timeoutMs atomic.Int32 // as granted by the server
 
+	requestedMs  int32 // the timeout to ask for
 	passwd       []byte
 	lastUsed     time.Time // when the last accepted connection ended
 	withholdZxid bool      // don't tell servers about lastZxid, see refusedZxid
+	restoring    bool      // not all watches have been restored since the last handshake
+	restoreFrom  int64     // what they have to be restored from, if restoring is set
 }
 
 // newSession returns a session that asks for the given timeout in milliseconds.
 func newSession(timeoutMs int32) *session {
-	s := &session{passwd: emptyPassword}
+	s := &session{passwd: emptyPassword, requestedMs: timeoutMs}
 	s.timeoutMs.Store(timeoutMs)
 	return s
 }
@@ -69,7 +73,7 @@ func (s *session) handshake() *connectRequest {
 	req := &connectRequest{
 		ProtocolVersion: protocolVersion,
 		LastZxidSeen:    s.lastZxid.Load(),
-		TimeOut:         s.timeoutMs.Load(),
+		TimeOut:         s.requestedMs,
 		SessionID:       s.id.Load(),
 		Passwd:          s.passwd,
 	}
@@ -80,8 +84,8 @@ func (s *session) handshake() *connectRequest {
 }
 
 // accepted handles the reply to a handshake. It returns the zxid that watches have
-// to be restored from. An error means that there is no session after all; like any
-// other failure it must be passed to failed.
+// to be restored from; call restored once that is done. An error means that there is
+// no session after all; like any other failure it must be passed to failed.
 func (s *session) accepted(r *connectResponse) (restoreFrom int64, err error) {
 	if r.SessionID == 0 {
 		return 0, ErrSessionExpired
@@ -100,7 +104,20 @@ func (s *session) accepted(r *connectResponse) (restoreFrom int64, err error) {
 		s.lastZxid.Store(0)
 		s.withholdZxid = false
 	}
-	return s.lastZxid.Load(), nil
+	// Any reply moves lastZxid forward, even while watches are still waiting to be
+	// restored. If that was cut short, the server must be asked about the changes
+	// since the earlier zxid again.
+	from := s.lastZxid.Load()
+	if s.restoring {
+		from = min(from, s.restoreFrom)
+	}
+	s.restoring, s.restoreFrom = true, from
+	return from, nil
+}
+
+// restored records that the server knows about all watches again.
+func (s *session) restored() {
+	s.restoring = false
 }
 
 // failed handles the failure of a handshake. If the session has expired, the next
@@ -111,6 +128,7 @@ func (s *session) failed(err error) (gaveUpZxid bool) {
 		s.id.Store(0)
 		s.passwd = emptyPassword
 		s.lastZxid.Store(0)
+		s.restoring = false // all watches have ended
 		return false
 	}
 	if s.withholdZxid || !s.refusedZxid(err) {

@@ -36,11 +36,12 @@ func DigestACL(perms int32, user, password string) []ACL {
 
 // FormatServers takes a slice of addresses, and makes sure they are in a format
 // that resembles <addr>:<port>. If the server has no port provided, the
-// DefaultPort constant is added to the end. IPv6 addresses without a port may be
+// DefaultPort constant is added to the end. Surrounding whitespace is removed. IPv6 addresses without a port may be
 // given with or without brackets.
 func FormatServers(servers []string) []string {
 	srvs := make([]string, len(servers))
 	for i, addr := range servers {
+		addr = strings.TrimSpace(addr)
 		srvs[i] = addr
 		host := strings.TrimSuffix(strings.TrimPrefix(addr, "["), "]")
 		if _, err := netip.ParseAddr(host); err == nil || !strings.Contains(addr, ":") {
@@ -96,19 +97,19 @@ func validatePath(path string, isSequential bool) error {
 			}
 
 			if last == '/' {
+				// The server appends a number to the last name of a sequential path.
 				if i+1 == n {
-					return ErrInvalidPath
-				}
-
-				next, _ := utf8.DecodeRuneInString(path[i+w:])
-				if next == '/' {
+					if !isSequential {
+						return ErrInvalidPath
+					}
+				} else if path[i+1] == '/' {
 					return ErrInvalidPath
 				}
 			}
 		case r >= '\u0000' && r <= '\u001f',
 			r >= '\u007f' && r <= '\u009f',
-			r >= '\uf000' && r <= '\uf8ff',
-			r >= '\ufff0' && r < '\uffff':
+			r >= '\ue000' && r <= '\uf8ff',
+			r >= '\ufff0': // Java's UTF-16 surrogates, which stand for anything above U+FFFF, are invalid too
 			return ErrInvalidPath
 		}
 		w = width
